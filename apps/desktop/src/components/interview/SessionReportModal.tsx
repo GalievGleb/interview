@@ -25,13 +25,14 @@ export default function SessionReportModal({
   onClose: () => void;
 }) {
   const [issue, setIssue] = useState('');
-  const [busyAction, setBusyAction] = useState<'open' | 'telegram' | null>(null);
+  const [busyAction, setBusyAction] = useState<'open' | 'telegram' | 'direct' | null>(null);
   const [error, setError] = useState('');
   const [result, setResult] = useState<{
     path?: string;
-    action: 'open' | 'telegram';
+    action: 'open' | 'telegram' | 'direct';
     telegramOpened: boolean;
     fileOpened?: boolean;
+    deliveredToTelegram?: boolean;
   } | null>(null);
 
   useEffect(() => {
@@ -41,7 +42,7 @@ export default function SessionReportModal({
     setResult(null);
   }, [session?.id]);
 
-  const prepareReport = async (action: 'open' | 'telegram') => {
+  const prepareReport = async (action: 'open' | 'telegram' | 'direct') => {
     if (!session || (action === 'telegram' && !issue.trim())) return;
     setBusyAction(action);
     setError('');
@@ -57,6 +58,21 @@ export default function SessionReportModal({
         issue,
         app: { version, channel, platform: navigator.userAgent },
       });
+      if (action === 'direct') {
+        const sent = await api.sendSessionReport({
+          filename: report.filename,
+          content: report.content,
+          issue: issue.trim(),
+          app_version: `${version} (${channel})`,
+          platform: navigator.userAgent,
+        });
+        setResult({
+          action: 'direct',
+          telegramOpened: false,
+          deliveredToTelegram: sent.deliveredToTelegram,
+        });
+        return;
+      }
       if (window.electronAPI?.shareSessionReport) {
         const shared = await window.electronAPI.shareSessionReport({
           ...report,
@@ -101,12 +117,21 @@ export default function SessionReportModal({
           </button>
           <button
             type="button"
-            className="btn-primary"
+            className="btn-secondary"
             disabled={busyAction !== null || !issue.trim()}
             onClick={() => void prepareReport('telegram')}
           >
             {busyAction === 'telegram' ? <Loader2 size={15} className="animate-spin" aria-hidden="true" /> : <Send size={15} aria-hidden="true" />}
             {busyAction === 'telegram' ? 'Готовлю…' : 'Прикрепить в Telegram'}
+          </button>
+          <button
+            type="button"
+            className="btn-primary"
+            disabled={busyAction !== null}
+            onClick={() => void prepareReport('direct')}
+          >
+            {busyAction === 'direct' ? <Loader2 size={15} className="animate-spin" aria-hidden="true" /> : <Send size={15} aria-hidden="true" />}
+            {busyAction === 'direct' ? 'Отправляю…' : 'Отправить разработчику'}
           </button>
         </>
       )}
@@ -134,9 +159,11 @@ export default function SessionReportModal({
         {result && (
           <div className="rounded-xl border border-emerald-400/30 bg-emerald-400/10 p-3 text-sm text-ink" role="status">
             <strong>
-              {result.action === 'open'
-                ? (result.fileOpened ? 'Отчёт открыт.' : result.path ? 'Отчёт сохранён. Файл показан в Проводнике.' : 'Отчёт скачан.')
-                : (result.telegramOpened ? 'Открыт чат поддержки SkillCue.' : 'Отчёт сохранён. Telegram не открылся.')}
+              {result.action === 'direct'
+                ? 'Отчёт отправлен разработчику! Спасибо.'
+                : result.action === 'open'
+                  ? (result.fileOpened ? 'Отчёт открыт.' : result.path ? 'Отчёт сохранён. Файл показан в Проводнике.' : 'Отчёт скачан.')
+                  : (result.telegramOpened ? 'Открыт чат поддержки SkillCue.' : 'Отчёт сохранён. Telegram не открылся.')}
             </strong>
             {result.action === 'telegram' && (
               <p className="mt-1 text-ink-muted">

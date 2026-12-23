@@ -222,6 +222,7 @@ export default function OverlayPage() {
     clearForceScreenFallback,
     screenAssistDiagnostics,
     sourceHealthWarning,
+    audioLevels,
     error,
     sessionId,
     forceAnswer,
@@ -1532,6 +1533,50 @@ export default function OverlayPage() {
             <span className="h-3 w-3 rounded-full bg-red-400" />
           )}
         </button>
+
+        {active && !paused && (
+          <div
+            className="overlay-no-drag flex items-center gap-1.5 rounded-full bg-white/5 px-2 py-0.5 text-[10px] font-semibold"
+            aria-label="Уровень звука микрофона и системы"
+          >
+            {sources.mic && (
+              <span
+                className="inline-flex items-center gap-1 text-violet-200/90"
+                title={`Микрофон: ${audioLevels.mic > 0 ? 'сигнал есть' : 'тишина'}`}
+              >
+                <span>М</span>
+                <span className="h-1.5 w-5 overflow-hidden rounded-full bg-white/15">
+                  <span
+                    className="block h-full rounded-full bg-violet-400 transition-all duration-150"
+                    style={{ width: `${Math.max(audioLevels.mic > 0 ? 20 : 0, audioLevels.mic)}%` }}
+                  />
+                </span>
+              </span>
+            )}
+            {sources.system && (
+              <span
+                className={`inline-flex items-center gap-1 ${
+                  sourceHealthWarning ? 'text-amber-300' : 'text-emerald-200/90'
+                }`}
+                title={
+                  sourceHealthWarning
+                    ? 'Системный звук не поступает — проверьте устройство вывода в Zoom'
+                    : `Системный звук (собеседник): ${audioLevels.system > 0 ? 'сигнал есть' : 'ожидание речи'}`
+                }
+              >
+                <span>С</span>
+                <span className="h-1.5 w-5 overflow-hidden rounded-full bg-white/15">
+                  <span
+                    className={`block h-full rounded-full transition-all duration-150 ${
+                      sourceHealthWarning ? 'bg-amber-400' : 'bg-emerald-400'
+                    }`}
+                    style={{ width: `${Math.max(audioLevels.system > 0 ? 20 : 0, audioLevels.system)}%` }}
+                  />
+                </span>
+              </span>
+            )}
+          </div>
+        )}
 
         {(active || starting || sessionId) && (
           <button

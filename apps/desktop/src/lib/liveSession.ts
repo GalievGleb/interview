@@ -56,7 +56,10 @@ export function recoverableSttErrorMessage(message: unknown): string | null {
   if (
     /openai mini stt (429|5\d\d)/i.test(value) ||
     normalized.includes('internal server error') ||
-    normalized.includes('сервис распознавания временно недоступен')
+    normalized.includes('сервис распознавания временно недоступен') ||
+    normalized.includes('realtime transcription is temporarily unavailable') ||
+    normalized.includes('realtime stt') ||
+    normalized.includes('temporarily unavailable')
   ) {
     return RECOVERABLE_STT_ERROR;
   }
@@ -192,7 +195,7 @@ export async function startLiveSession(
   let attempts = 0;
   let reconnectTimer: number | null = null;
   let captureEpoch = 0;
-  const MAX_RECONNECT = 5;
+  const MAX_RECONNECT = 12;
 
   const stopCapture = () => {
     captureEpoch += 1;

@@ -6,14 +6,16 @@ from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
 from fastapi import APIRouter, Depends
+import httpx
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.config import get_settings
 from app.core.errors import AppError
 from app.db.models import InterviewSession, SessionAssessment, SessionDiagnostic, Transcript
 from app.db.session import get_db
-from app.services import quota
+from app.services import provider_adapter, quota
 from app.services.session_analysis import analyze_session, session_analysis_source_fingerprint
 from app.services.session_mutation_lock import (
     async_session_mutation_lock,
@@ -1047,3 +1049,55 @@ def get_session_analysis(session_id: str, db: Session = Depends(get_db)) -> dict
         row.analysis_json = json.dumps(saved, ensure_ascii=False)
         db.commit()
     return saved
+
+
+class SendDiagnosticReportPayload(BaseModel):
+    filename: str | None = Field(default=None, max_length=120)
+    content: str = Field(min_length=1, max_length=300_000)
+    issue: str | None = Field(default=None, max_length=2000)
+    app_version: str | None = Field(default=None, max_length=64)
+    platform: str | None = Field(default=None, max_length=256)
+
+
+@router.post("/report/send")
+async def send_session_report(payload: SendDiagnosticReportPayload) -> dict:
+    """Переслать обезличенный отчёт сессии на гейтвей SkillCue (в 1 клик)."""
+    gateway_root = provider_adapter._gateway_root_url(get_settings().skillcue_gateway_url)
+    if not gateway_root:
+        raise AppError("Сервер отчётов не настроен.", 503, "gateway_unavailable")
+    license_key = await provider_adapter._gateway_license_key()
+    if not license_key:
+        raise AppError(
+            "Войдите в аккаунт или активируйте доступ, чтобы отправить отчёт в 1 клик.",
+            401,
+            "missing_license",
+        )
+    url = f"{gateway_root}/gateway/diagnostics/report"
+    body = {
+        "filename": payload.filename,
+        "content": payload.content,
+        "issue": payload.issue or "",
+        "appVersion": payload.app_version or "",
+        "platform": payload.platform or "",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.post(
+                url,
+                json=body,
+                headers={"Authorization": f"Bearer {license_key}"},
+            )
+    except Exception as exc:  # noqa: BLE001
+        raise AppError("Не удалось связаться с сервером SkillCue.", 502, "gateway_unreachable") from exc
+
+    if not resp.is_success:
+        try:
+            err_msg = (resp.json().get("error") or {}).get("message")
+        except Exception:  # noqa: BLE001
+            err_msg = None
+        raise AppError(
+            str(err_msg or f"Сервер вернул ошибку ({resp.status_code})."),
+            resp.status_code if 400 <= resp.status_code < 600 else 502,
+            "report_send_failed",
+        )
+    return resp.json()

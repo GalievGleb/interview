@@ -45,6 +45,7 @@ _active_live_streams = 0
 # Two short retries stay below the gateway's new-session rate limit; the proven
 # upload stream remains the final fallback for a real outage.
 REALTIME_RECONNECT_DELAYS_S = (0.2, 0.8)
+REALTIME_HEALTHY_SESSION_S = 30.0
 
 
 async def run_configured_live_stream(
@@ -56,7 +57,9 @@ async def run_configured_live_stream(
 ) -> None:
     """Run experimental Realtime STT with the proven upload path as fallback."""
     if settings.skillcue_realtime_stt:
-        for reconnect_delay in (*REALTIME_RECONNECT_DELAYS_S, None):
+        consecutive_failures = 0
+        while True:
+            started_at = time.monotonic()
             try:
                 await run_openai_realtime_stream(
                     ws,
@@ -65,12 +68,16 @@ async def run_configured_live_stream(
                 )
                 return
             except RealtimeUnavailable as exc:
-                if reconnect_delay is None:
+                if time.monotonic() - started_at >= REALTIME_HEALTHY_SESSION_S:
+                    consecutive_failures = 0
+                if consecutive_failures >= len(REALTIME_RECONNECT_DELAYS_S):
                     logger.warning(
                         "Realtime STT unavailable after reconnects; falling back to Mini upload: %s",
                         exc,
                     )
                     break
+                reconnect_delay = REALTIME_RECONNECT_DELAYS_S[consecutive_failures]
+                consecutive_failures += 1
                 logger.warning(
                     "Realtime STT connection ended; reconnecting in %.1f s: %s",
                     reconnect_delay,

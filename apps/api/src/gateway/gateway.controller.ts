@@ -110,6 +110,27 @@ class VisitPromoDto {
   code!: string;
 }
 
+class DiagnosticReportDto {
+  @IsString()
+  content!: string;
+
+  @IsOptional()
+  @IsString()
+  filename?: string;
+
+  @IsOptional()
+  @IsString()
+  issue?: string;
+
+  @IsOptional()
+  @IsString()
+  appVersion?: string;
+
+  @IsOptional()
+  @IsString()
+  platform?: string;
+}
+
 @Controller()
 export class GatewayController {
   constructor(
@@ -495,5 +516,16 @@ export class GatewayController {
   @Get('gateway/checkout/status')
   async checkoutStatus(@Query('payment') paymentId: string) {
     return this.billing.status(paymentId);
+  }
+
+  /** Отправка диагностического отчёта разработчику в 1 клик. */
+  @Post('gateway/diagnostics/report')
+  @HttpCode(200)
+  async submitDiagnosticReport(
+    @Headers('authorization') auth: string | undefined,
+    @Body() dto: DiagnosticReportDto,
+  ) {
+    const license = this.gateway.authorize(auth);
+    return this.gateway.submitDiagnosticReport(license, dto);
   }
 }

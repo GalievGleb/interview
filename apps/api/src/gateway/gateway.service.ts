@@ -9,6 +9,8 @@
  */
 import { HttpException, Injectable, Logger, UnauthorizedException } from '@nestjs/common';
 import { createHash } from 'crypto';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { RedisService } from '../redis/redis.service';
 import {
   VerifiedLicense,
@@ -931,5 +933,101 @@ export class GatewayService {
       totalTokens: rows.reduce((s, r) => s + r.tokens, 0),
       top: rows.slice(0, 20),
     };
+  }
+
+  async submitDiagnosticReport(
+    license: VerifiedLicense,
+    input: {
+      filename?: string;
+      content: string;
+      issue?: string;
+      appVersion?: string;
+      platform?: string;
+    },
+  ): Promise<{ ok: true; id: string; deliveredToTelegram: boolean }> {
+    const content = String(input.content ?? '').trim();
+    if (!content) {
+      throw new HttpException(
+        { error: { message: 'Отчёт пустой.', code: 'empty_report' } },
+        400,
+      );
+    }
+    if (content.length > 300_000) {
+      throw new HttpException(
+        { error: { message: 'Отчёт слишком большой (лимит 300 КБ).', code: 'report_too_large' } },
+        413,
+      );
+    }
+
+    const client = this.redis.getClient();
+    const rateKey = `gw:diag:${license.id}`;
+    const count = await client.incr(rateKey);
+    if (count === 1) await client.expire(rateKey, 600);
+    if (count > 5) {
+      throw new HttpException(
+        { error: { message: 'Слишком много отчётов подряд. Повторите через пару минут.', code: 'rate_limited' } },
+        429,
+      );
+    }
+
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const emailSlug = String(license.payload.email || 'user')
+      .toLowerCase()
+      .replace(/[^a-z0-9@._-]+/g, '_')
+      .slice(0, 48);
+    const id = `${stamp}_${license.id.slice(0, 8)}`;
+    const safeFilename =
+      String(input.filename ?? '')
+        .replace(/[^a-zA-Z0-9._-]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 80) || `skillcue-report-${id}.md`;
+    const finalName = safeFilename.endsWith('.md') ? safeFilename : `${safeFilename}.md`;
+
+    const reportsDir = process.env.GATEWAY_REPORTS_DIR || '/opt/skillcue/reports';
+    try {
+      await mkdir(reportsDir, { recursive: true });
+      await writeFile(join(reportsDir, `${stamp}_${emailSlug}_${finalName}`), content, 'utf8');
+    } catch (error) {
+      this.logger.warn(`Failed to persist diagnostic report to disk: ${String(error)}`);
+    }
+
+    let deliveredToTelegram = false;
+    const botToken = String(process.env.TELEGRAM_BOT_TOKEN ?? '').trim();
+    const chatId = String(process.env.TELEGRAM_ADMIN_CHAT_ID ?? '').trim();
+    if (botToken && chatId) {
+      try {
+        const issueLine = String(input.issue ?? '').trim().slice(0, 500);
+        const caption = [
+          `Отчёт SkillCue ${String(input.appVersion ?? '').trim() || ''}`.trim(),
+          `Пользователь: ${license.payload.email} (${normalizePlan(license.payload.plan)})`,
+          input.platform ? `ОС: ${String(input.platform).slice(0, 120)}` : '',
+          issueLine ? `Комментарий: ${issueLine}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n')
+          .slice(0, 1000);
+
+        const form = new FormData();
+        form.append('chat_id', chatId);
+        form.append('caption', caption);
+        form.append(
+          'document',
+          new Blob([content], { type: 'text/markdown;charset=utf-8' }),
+          finalName,
+        );
+        const resp = await fetch(`https://api.telegram.org/bot${botToken}/sendDocument`, {
+          method: 'POST',
+          body: form,
+        });
+        deliveredToTelegram = resp.ok;
+        if (!resp.ok) {
+          this.logger.warn(`Telegram sendDocument returned HTTP ${resp.status}`);
+        }
+      } catch (error) {
+        this.logger.warn(`Failed to deliver diagnostic report to Telegram: ${String(error)}`);
+      }
+    }
+
+    return { ok: true, id, deliveredToTelegram };
   }
 }

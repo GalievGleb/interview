@@ -965,6 +965,18 @@ export const api = {
 
   getSession: (id: string) => request<SessionDetail>(`/sessions/${id}`),
 
+  sendSessionReport: (payload: {
+    filename: string;
+    content: string;
+    issue?: string;
+    app_version?: string;
+    platform?: string;
+  }) =>
+    request<{ ok: boolean; id: string; deliveredToTelegram: boolean }>('/sessions/report/send', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   deleteSession: async (id: string) => {
     try {
       return await request<{ deleted: string }>(`/sessions/${id}`, { method: 'DELETE' });

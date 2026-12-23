@@ -310,6 +310,10 @@ export function useLiveCopilot() {
   const [sourceHealthWarning, setSourceHealthWarning] = useState<
     LiveSourceHealthWarning | null
   >(null);
+  const [audioLevels, setAudioLevels] = useState<{ mic: number; system: number }>({
+    mic: 0,
+    system: 0,
+  });
   const [sttDebug, setSttDebug] = useState<SttDebugInfo | null>(null);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [sessionStartedAt, setSessionStartedAt] = useState<number | null>(null);
@@ -2306,6 +2310,11 @@ export function useLiveCopilot() {
               // Record the trigger speaker's mic so the debug WAV is the user's voice.
               if (speaker === triggerSpeakerRef.current) debugRef.current.audioFrame(buffer);
               if (signal) {
+                const level = Math.min(100, Math.round(Math.min(1, signal.rms * 14) * 100));
+                const quantized = level >= 8 ? Math.round(level / 10) * 10 : 0;
+                setAudioLevels((prev) =>
+                  prev[source] === quantized ? prev : { ...prev, [source]: quantized },
+                );
                 updateSourceHealth(
                   sourceHealthRef.current.observeAudioFrame(source, captureEpoch, signal),
                 );
@@ -2492,6 +2501,7 @@ export function useLiveCopilot() {
     clearSourceHealthTimer();
     sourceHealthRef.current = new LiveSourceHealth(liveSourcesRef.current);
     setSourceHealthWarning(null);
+    setAudioLevels({ mic: 0, system: 0 });
     timeoutScreenPartialRef.current.clearCandidates();
     liveRef.current.forEach((entry) => entry.session.pause());
     speechActivityRef.current.reset();
@@ -2532,6 +2542,7 @@ export function useLiveCopilot() {
     setPaused(false);
     setReconnecting(null);
     setSourceHealthWarning(null);
+    setAudioLevels({ mic: 0, system: 0 });
     screenTaskAvailableRef.current = false;
     sessionContextRef.current = createEmptySessionContext();
     if (hadStreams || sessionRef.current) {
@@ -2676,6 +2687,7 @@ export function useLiveCopilot() {
     error,
     reconnecting,
     sourceHealthWarning,
+    audioLevels,
     sttDebug,
     sessionId,
     sessionStartedAt,
