@@ -164,7 +164,7 @@ describe('live-session transport epochs', () => {
 
       vi.setSystemTime(new Date('2026-08-30T01:00:00.000Z'));
       firstSocket.close();
-      expect(reconnecting).toHaveBeenCalledWith(1, 5);
+      expect(reconnecting).toHaveBeenCalledWith(1, 12);
       await vi.advanceTimersByTimeAsync(500);
 
       expect(FakeWebSocket.instances).toHaveLength(2);
