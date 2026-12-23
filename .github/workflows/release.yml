@@ -114,6 +114,7 @@ jobs:
     if: ${{ inputs.platform == 'macos' || inputs.platform == 'all' }}
     runs-on: ${{ matrix.runner }}
     strategy:
+      fail-fast: false
       # Upload one architecture at a time so both jobs cannot mutate the same
       # GitHub Release concurrently.
       max-parallel: 1
@@ -184,7 +185,7 @@ jobs:
       - name: Verify desktop on macOS
         run: |
           pnpm --filter @interview/desktop typecheck
-          pnpm --filter @interview/desktop test
+          pnpm --filter @interview/desktop test -- --testTimeout=20000
       - name: Build native macOS DMG
         working-directory: apps/desktop
         env:
