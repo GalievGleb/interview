@@ -90,9 +90,8 @@ describe('macOS desktop distribution', () => {
   it('offers both macOS architectures on the Russian and English landing pages', () => {
     for (const relative of ['landing/index.html', 'landing/en/index.html']) {
       const source = fs.readFileSync(path.join(repoRoot, relative), 'utf8');
-      // A Mac-only prerelease must not depend on the Windows/Intel latest tag.
-      expect(source).toContain('/releases/download/v0.1.16/SkillCue-macOS-arm64.dmg');
-      expect(source).toContain('/releases/download/v0.1.15/SkillCue-macOS-x64.dmg');
+      expect(source).toContain('/releases/download/v0.1.19/SkillCue-macOS-arm64.dmg');
+      expect(source).toContain('/releases/download/v0.1.19/SkillCue-macOS-x64.dmg');
     }
   });
 });
