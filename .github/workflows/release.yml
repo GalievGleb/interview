@@ -115,12 +115,10 @@ jobs:
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
-      # Upload one architecture at a time so both jobs cannot mutate the same
-      # GitHub Release concurrently.
-      max-parallel: 1
+      max-parallel: 2
       matrix:
         include:
-          - runner: macos-15
+          - runner: macos-26
             arch: arm64
             binary_arch: arm64
           - runner: macos-15-intel

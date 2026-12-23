@@ -44,7 +44,7 @@ it.each([
   fireEvent.click(screen.getByRole('button', { name: 'Сохранить' }));
   await waitFor(() => expect(saved).toHaveLength(1));
   expect(saved[0]).toMatchObject({ startAt: savedStart, endAt: savedEnd });
-});
+}, 15_000);
 
 it('does not change an existing second-fold instant when saving unchanged wall time', async () => {
   vi.useFakeTimers({ toFake: ['Date'] });

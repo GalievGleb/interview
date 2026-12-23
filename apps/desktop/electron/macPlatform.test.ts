@@ -34,7 +34,7 @@ describe('macOS desktop distribution', () => {
     );
 
     expect(workflow).toContain('runs-on: ${{ matrix.runner }}');
-    expect(workflow).toContain('runner: macos-15');
+    expect(workflow).toMatch(/runner:\s*macos-(15|26)/);
     expect(workflow).toContain('arch: arm64');
     expect(workflow).toContain('runner: macos-15-intel');
     expect(workflow).toContain('arch: x64');
