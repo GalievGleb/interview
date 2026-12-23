@@ -231,6 +231,7 @@ export default function OverlayPage() {
     start,
     pause,
     resume,
+    reconnectAudio,
     stop,
   } = useLiveCopilot();
   const { sources, sttOptions, setSources } = useLiveCopilotPrefs();
@@ -1784,6 +1785,18 @@ export default function OverlayPage() {
                             {label}
                           </button>
                         ))}
+                        {active && !paused && (
+                          <button
+                            type="button"
+                            className="btn-ghost mt-0.5 w-full justify-start rounded-lg px-2 py-2 text-xs text-emerald-300 hover:text-emerald-200"
+                            onClick={() => {
+                              setMenuOpen(false);
+                              void reconnectAudio();
+                            }}
+                          >
+                            ↻ {t('overlay.reconnectAudio')}
+                          </button>
+                        )}
 
                         <div className="ovl-menu-sep" />
                         <button

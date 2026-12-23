@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useLocation, useSearchParams } from 'react-router-dom';
 import MicrophoneSettings from '../components/MicrophoneSettings';
+import SystemAudioSettings from '../components/SystemAudioSettings';
 import BrowserTaskConnection from '../components/BrowserTaskConnection';
 import LicenseCard from '../components/LicenseCard';
 import PlanPicker from '../components/PlanPicker';
@@ -908,6 +909,7 @@ export default function SettingsPage() {
         {tab === 'account' && <><AccountCard /><BackupCard /></>}
 
         {tab === 'speech' && <MicrophoneSettings />}
+        {tab === 'speech' && <SystemAudioSettings />}
 
         {tab === 'modes' && <AnswerModesSettings />}
 

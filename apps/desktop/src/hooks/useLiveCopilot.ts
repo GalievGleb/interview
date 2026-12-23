@@ -317,6 +317,8 @@ export function useLiveCopilot() {
   const [sttDebug, setSttDebug] = useState<SttDebugInfo | null>(null);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [sessionStartedAt, setSessionStartedAt] = useState<number | null>(null);
+  const reconnectingAudioRef = useRef(false);
+  const lastAutoReconnectAtRef = useRef(0);
   const sttDebugRef = useRef<SttDebugInfo | null>(null);
 
   useEffect(() => {
@@ -2522,6 +2524,61 @@ export function useLiveCopilot() {
     }
   }, [active, paused]);
 
+  const reconnectAudio = useCallback(async () => {
+    if (!active || paused || liveRef.current.length === 0 || reconnectingAudioRef.current) {
+      return false;
+    }
+    const gen = startupGenerationRef.current;
+    reconnectingAudioRef.current = true;
+    setError('');
+    setReconnecting('Переподключаю звук…');
+    clearSourceHealthTimer();
+    sourceHealthRef.current = new LiveSourceHealth(liveSourcesRef.current);
+    setSourceHealthWarning(null);
+    setAudioLevels({ mic: 0, system: 0 });
+    timeoutScreenPartialRef.current.clearCandidates();
+    speechActivityRef.current.reset();
+    try {
+      liveRef.current.forEach((entry) => entry.session.pause());
+      await new Promise((resolve) => window.setTimeout(resolve, 180));
+      if (startupGenerationRef.current !== gen || liveRef.current.length === 0) {
+        return false;
+      }
+      await Promise.all(liveRef.current.map((entry) => entry.session.resume()));
+      timingRef.current.audioCaptureStartAt = performance.now();
+      setReconnecting(null);
+      return true;
+    } catch (err) {
+      setReconnecting(null);
+      setError(err instanceof Error ? err.message : t('live.startFailed'));
+      return false;
+    } finally {
+      reconnectingAudioRef.current = false;
+    }
+  }, [active, clearSourceHealthTimer, paused]);
+
+  useEffect(() => {
+    if (!active || paused || sourceHealthWarning !== SYSTEM_NO_SIGNAL_WARNING) return;
+    const devices = navigator.mediaDevices;
+    if (!devices?.addEventListener) return;
+    let timer: number | null = null;
+    const onDeviceChange = () => {
+      const now = Date.now();
+      if (now - lastAutoReconnectAtRef.current < 10_000) return;
+      if (timer != null) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        timer = null;
+        lastAutoReconnectAtRef.current = Date.now();
+        void reconnectAudio();
+      }, 800);
+    };
+    devices.addEventListener('devicechange', onDeviceChange);
+    return () => {
+      devices.removeEventListener('devicechange', onDeviceChange);
+      if (timer != null) window.clearTimeout(timer);
+    };
+  }, [active, paused, reconnectAudio, sourceHealthWarning]);
+
   const stop = useCallback(async () => {
     echoGateRef.current.finish();
     startupGenerationRef.current += 1;
@@ -2702,6 +2759,7 @@ export function useLiveCopilot() {
     start,
     pause,
     resume,
+    reconnectAudio,
     stop,
   };
 }
