@@ -13,7 +13,7 @@ DETAIL = 'data:image/jpeg;base64,' + base64.b64encode(b'\xff\xd8\xff\xe0test\xff
 
 @pytest.mark.parametrize('channel,platform,typed', [
     ('stable', 'win32', True), ('alpha', 'win32', True),
-    ('stable', 'darwin', False), ('dev', 'win32', False), ('', 'win32', False),
+    ('stable', 'darwin', True), ('dev', 'win32', False), ('', 'win32', False),
 ])
 @pytest.mark.parametrize('explicit', [False, True])
 def test_channel_screen_route_preserves_typed_details_and_model_policy(
