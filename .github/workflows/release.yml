@@ -118,7 +118,7 @@ jobs:
       max-parallel: 2
       matrix:
         include:
-          - runner: macos-26
+          - runner: macos-15
             arch: arm64
             binary_arch: arm64
           - runner: macos-15-intel
