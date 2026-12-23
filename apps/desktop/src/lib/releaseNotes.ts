@@ -12,6 +12,14 @@ export interface ReleaseNote {
 
 export const RELEASE_NOTES: ReleaseNote[] = [
   {
+    version: '0.1.21',
+    date: '2026-12-23',
+    title: 'Быстрое переключение вкладок Live и Код с экрана',
+    points: [
+      'Добавлены глобальные комбинации Ctrl+Alt+1 (Live) и Ctrl+Alt+2 (Код с экрана) — работают даже поверх Zoom и редактора кода.',
+    ],
+  },
+  {
     version: '0.1.20',
     date: '2026-12-23',
     title: 'Вкладка «Код с экрана», история ответов и стабильность live-оверлея',

@@ -277,6 +277,11 @@ const api = {
       ipcRenderer.on('overlay:navigate-history', handler);
       return () => ipcRenderer.removeListener('overlay:navigate-history', handler);
     },
+    onSelectViewTab: (cb: (tab: 'live' | 'screen') => void) => {
+      const handler = (_event: unknown, tab: 'live' | 'screen') => cb(tab);
+      ipcRenderer.on('overlay:select-view-tab', handler);
+      return () => ipcRenderer.removeListener('overlay:select-view-tab', handler);
+    },
   },
   window: {
     setSkipTaskbar: (skip: boolean) => ipcRenderer.invoke('window:setSkipTaskbar', skip),

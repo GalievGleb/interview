@@ -569,6 +569,7 @@ export interface ElectronAPI {
     onToggleClickThrough?: (cb: () => void) => () => void;
     onScroll?: (cb: (direction: -1 | 1) => void) => () => void;
     onNavigateHistory?: (cb: (direction: -1 | 1) => void) => () => void;
+    onSelectViewTab?: (cb: (tab: 'live' | 'screen') => void) => () => void;
   };
   window: {
     setSkipTaskbar: (skip: boolean) => Promise<void>;

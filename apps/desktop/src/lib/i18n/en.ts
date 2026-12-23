@@ -905,6 +905,7 @@ export const en: Record<I18nKey, string> = {
   'overlay.clickThrough': 'Click through overlay',
   'overlay.kb.clickThrough': 'Toggle click-through mode',
   'overlay.kb.history': 'Previous / next answer',
+  'overlay.kb.switchTabs': 'Switch Live / Screen code tab',
   'overlay.opacity': 'Opacity',
   'overlay.modes': 'Modes',
   'overlay.manageModes': '✎ Manage modes',

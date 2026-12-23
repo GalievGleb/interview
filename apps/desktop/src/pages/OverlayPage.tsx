@@ -912,6 +912,12 @@ export default function OverlayPage() {
     });
   }, [exchange, exchangeArchive]);
 
+  const selectViewTab = useCallback((tab: 'live' | 'screen') => {
+    if (tab === 'screen' && !pinnedScreenExchange) return;
+    setHistoryCursor(null);
+    setActiveViewTab(tab);
+  }, [pinnedScreenExchange]);
+
   const closeExchange = useCallback(() => {
     screenExchangeOwnerRef.current = null;
     resetScreenTaskContext();
@@ -1323,6 +1329,17 @@ export default function OverlayPage() {
         navigateAnswerHistory(e.key === 'ArrowRight' ? 1 : -1);
         return;
       }
+      // Переключение вкладок Live / Код с экрана: Ctrl+Alt+1 / Ctrl+Alt+2.
+      if (mod && e.altKey && !e.shiftKey && (e.code === 'Digit1' || e.key === '1')) {
+        e.preventDefault();
+        selectViewTab('live');
+        return;
+      }
+      if (mod && e.altKey && !e.shiftKey && (e.code === 'Digit2' || e.key === '2')) {
+        e.preventDefault();
+        selectViewTab('screen');
+        return;
+      }
       if (mod && e.shiftKey && e.key === 'Enter') {
         e.preventDefault();
         if (e.repeat) return;
@@ -1366,7 +1383,7 @@ export default function OverlayPage() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [menuOpen, exchange, recap, submitCandidateFollowUp, submitForcedAnswer, submitForcedScreenAnswer, closeExchange, scrollOverlayContent, navigateAnswerHistory, stopSession]);
+  }, [menuOpen, exchange, recap, submitCandidateFollowUp, submitForcedAnswer, submitForcedScreenAnswer, closeExchange, scrollOverlayContent, navigateAnswerHistory, selectViewTab, stopSession]);
 
   useEffect(
     () => window.electronAPI?.overlay.onForceAnswer?.(() => submitForcedAnswer('global')),
@@ -1391,6 +1408,11 @@ export default function OverlayPage() {
   useEffect(
     () => window.electronAPI?.overlay.onNavigateHistory?.((direction) => navigateAnswerHistory(direction)),
     [navigateAnswerHistory],
+  );
+
+  useEffect(
+    () => window.electronAPI?.overlay.onSelectViewTab?.((tab) => selectViewTab(tab)),
+    [selectViewTab],
   );
 
   // Клик мимо меню — закрыть.
@@ -1436,6 +1458,7 @@ export default function OverlayPage() {
     { labelKey: 'overlay.kb.move', keys: 'Ctrl+↑↓←→', d: 'M5 9 2 12l3 3|M9 5l3-3 3 3|M15 19l-3 3-3-3|M19 9l3 3-3 3|M2 12h20|M12 2v20' },
     { labelKey: 'overlay.kb.scroll', keys: 'Ctrl+Shift+↑↓', d: 'M8 7l4-4 4 4|M8 17l4 4 4-4' },
     { labelKey: 'overlay.kb.history', keys: 'Ctrl+Shift+←→', d: 'M15 18l-6-6 6-6|M9 6l6 6-6 6' },
+    { labelKey: 'overlay.kb.switchTabs', keys: 'Ctrl+Alt+1/2', d: 'M3 5h18v14H3z|M12 5v14' },
     { labelKey: 'overlay.kb.resize', keys: 'Ctrl +/−', d: 'M15 3h6v6|M9 21H3v-6|M21 3l-7 7|M3 21l7-7' },
     { labelKey: 'overlay.kb.transcript', keys: 'Ctrl+/', d: 'M4 6h16|M4 12h16|M4 18h10' },
     { labelKey: 'overlay.kb.clickThrough', keys: 'Ctrl+Alt+0', d: 'M4 12h16|M12 4v16|M4 4l16 16' },
@@ -2075,25 +2098,29 @@ export default function OverlayPage() {
                         <>
                           <button
                             type="button"
-                            className={`rounded-md px-2 py-0.5 font-semibold transition ${
+                            title="Live-ответы (Ctrl+Alt+1)"
+                            className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-semibold transition ${
                               historyCursor === null && activeViewTab === 'live'
                                 ? 'bg-emerald-500/25 text-emerald-200'
                                 : 'text-white/65 hover:bg-white/10 hover:text-white'
                             }`}
-                            onClick={() => { setHistoryCursor(null); setActiveViewTab('live'); }}
+                            onClick={() => selectViewTab('live')}
                           >
-                            Live{streaming ? ' ●' : ''}
+                            <span>Live{streaming ? ' ●' : ''}</span>
+                            <kbd className="rounded bg-white/10 px-1 text-[9px] font-medium text-white/55">1</kbd>
                           </button>
                           <button
                             type="button"
-                            className={`rounded-md px-2 py-0.5 font-semibold transition ${
+                            title="Код с экрана (Ctrl+Alt+2)"
+                            className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-semibold transition ${
                               historyCursor === null && activeViewTab === 'screen'
                                 ? 'bg-emerald-500/25 text-emerald-200'
                                 : 'text-white/65 hover:bg-white/10 hover:text-white'
                             }`}
-                            onClick={() => { setHistoryCursor(null); setActiveViewTab('screen'); }}
+                            onClick={() => selectViewTab('screen')}
                           >
-                            Код с экрана
+                            <span>Код с экрана</span>
+                            <kbd className="rounded bg-white/10 px-1 text-[9px] font-medium text-white/55">2</kbd>
                           </button>
                         </>
                       )}

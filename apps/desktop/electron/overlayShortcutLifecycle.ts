@@ -11,6 +11,7 @@ export interface OverlayMoveShortcuts {
   move(dx: number, dy: number): void;
   scroll?(direction: -1 | 1): void;
   navigateHistory?(direction: -1 | 1): void;
+  selectViewTab?(tab: 'live' | 'screen'): void;
   step?: number;
 }
 
@@ -35,6 +36,11 @@ const HISTORY_ACCELERATORS = [
   ['CommandOrControl+Shift+Right', 1],
 ] as const;
 
+const VIEW_TAB_ACCELERATORS = [
+  ['CommandOrControl+Alt+1', 'live'],
+  ['CommandOrControl+Alt+2', 'screen'],
+] as const;
+
 const CLICK_THROUGH_ACCELERATORS = ['CommandOrControl+Alt+0', 'CommandOrControl+Alt+O'] as const;
 
 export function bindOverlayShortcutLifecycle(
@@ -53,6 +59,9 @@ export function bindOverlayShortcutLifecycle(
       }
       if (moveShortcuts.navigateHistory) {
         for (const [accelerator] of HISTORY_ACCELERATORS) shortcuts.unregister(accelerator);
+      }
+      if (moveShortcuts.selectViewTab) {
+        for (const [accelerator] of VIEW_TAB_ACCELERATORS) shortcuts.unregister(accelerator);
       }
     }
     if (clickThroughShortcut) {
@@ -92,6 +101,15 @@ export function bindOverlayShortcutLifecycle(
             shortcuts.register(accelerator, () => moveShortcuts.navigateHistory?.(direction));
           } catch {
             // History navigation inside the focused overlay remains available.
+          }
+        }
+      }
+      if (moveShortcuts.selectViewTab) {
+        for (const [accelerator, tab] of VIEW_TAB_ACCELERATORS) {
+          try {
+            shortcuts.register(accelerator, () => moveShortcuts.selectViewTab?.(tab));
+          } catch {
+            // Tab switching inside the focused overlay remains available.
           }
         }
       }

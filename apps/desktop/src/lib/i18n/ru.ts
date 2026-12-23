@@ -909,6 +909,7 @@ export const ru = {
   'overlay.clickThrough': 'Клики сквозь оверлей',
   'overlay.kb.clickThrough': 'Включить / выключить клики сквозь оверлей',
   'overlay.kb.history': 'Прошлый / следующий ответ',
+  'overlay.kb.switchTabs': 'Вкладка Live / Код с экрана',
   'overlay.opacity': 'Прозрачность',
   'overlay.modes': 'Режимы',
   'overlay.manageModes': '✎ Управлять режимами',

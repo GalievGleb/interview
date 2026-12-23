@@ -767,6 +767,9 @@ function createOverlayWindow(): BrowserWindow {
       navigateHistory: (direction) => {
         if (!win.webContents.isDestroyed()) win.webContents.send('overlay:navigate-history', direction);
       },
+      selectViewTab: (tab) => {
+        if (!win.webContents.isDestroyed()) win.webContents.send('overlay:select-view-tab', tab);
+      },
       step: 40,
     },
     {
