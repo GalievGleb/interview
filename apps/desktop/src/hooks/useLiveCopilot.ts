@@ -564,7 +564,7 @@ export function useLiveCopilot() {
               pendingTriggerSequenceRef.current = null;
               timeoutScreenPartialRef.current.clearGeneration(scheduledGeneration);
               syncForceSnapshot();
-              setError(t('live.forceNoAudio'));
+              setError(t('live.forceTimeout'));
               hasSessionContentRef.current = true;
               debugRef.current.event('error', {
                 ...(source ? withAudioSource(source, {}) : {}),

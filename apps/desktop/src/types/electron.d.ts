@@ -568,6 +568,7 @@ export interface ElectronAPI {
     onCandidateFollowUp?: (cb: () => void) => () => void;
     onToggleClickThrough?: (cb: () => void) => () => void;
     onScroll?: (cb: (direction: -1 | 1) => void) => () => void;
+    onNavigateHistory?: (cb: (direction: -1 | 1) => void) => () => void;
   };
   window: {
     setSkipTaskbar: (skip: boolean) => Promise<void>;

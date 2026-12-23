@@ -21,6 +21,7 @@ MANUAL_NOISE_FLOOR_MULT = 1.5
 NOISE_FLOOR_MULT = 2.5
 SILENCE_HANG_MS = 500
 MIN_SPEECH_MS = 250
+AUTO_COMMIT_UTTERANCE_MS = 16000
 MAX_UTTERANCE_MS = 30000
 PREROLL_MS = 180
 RECEIVE_POLL_S = 0.08
@@ -129,7 +130,7 @@ class Endpointer:
             and self.speech_ms >= MIN_SPEECH_MS
             and (
                 silence_ms >= self.silence_hang_ms
-                or self.speech_ms >= MAX_UTTERANCE_MS
+                or self.speech_ms >= AUTO_COMMIT_UTTERANCE_MS
             )
         )
 

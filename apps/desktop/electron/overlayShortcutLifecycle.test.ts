@@ -64,11 +64,13 @@ describe('overlay shortcut lifecycle', () => {
     };
     const move = vi.fn();
     const scroll = vi.fn();
+    const navigateHistory = vi.fn();
     const overlay = fakeOverlayWindow();
 
     bindOverlayShortcutLifecycle(overlay, shortcuts, vi.fn(), {
       move,
       scroll,
+      navigateHistory,
       step: 40,
     });
     overlay.emit('show');
@@ -79,17 +81,23 @@ describe('overlay shortcut lifecycle', () => {
     callbacks.get('CommandOrControl+Down')?.();
     callbacks.get('CommandOrControl+Shift+Up')?.();
     callbacks.get('CommandOrControl+Shift+Down')?.();
+    callbacks.get('CommandOrControl+Shift+Left')?.();
+    callbacks.get('CommandOrControl+Shift+Right')?.();
     expect(move).toHaveBeenNthCalledWith(1, 40, 0);
     expect(move).toHaveBeenNthCalledWith(2, 0, -40);
     expect(move).toHaveBeenNthCalledWith(3, -40, 0);
     expect(move).toHaveBeenNthCalledWith(4, 0, 40);
     expect(scroll).toHaveBeenNthCalledWith(1, -1);
     expect(scroll).toHaveBeenNthCalledWith(2, 1);
+    expect(navigateHistory).toHaveBeenNthCalledWith(1, -1);
+    expect(navigateHistory).toHaveBeenNthCalledWith(2, 1);
 
     overlay.emit('hide');
     expect(shortcuts.unregister).toHaveBeenCalledWith('CommandOrControl+Right');
     expect(shortcuts.unregister).toHaveBeenCalledWith('CommandOrControl+Up');
     expect(shortcuts.unregister).toHaveBeenCalledWith('CommandOrControl+Shift+Down');
+    expect(shortcuts.unregister).toHaveBeenCalledWith('CommandOrControl+Shift+Left');
+    expect(shortcuts.unregister).toHaveBeenCalledWith('CommandOrControl+Shift+Right');
     expect(shortcuts.register).not.toHaveBeenCalledWith(
       'CommandOrControl+\\',
       expect.any(Function),

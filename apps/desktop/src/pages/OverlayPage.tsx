@@ -234,8 +234,48 @@ export default function OverlayPage() {
   } = useLiveCopilot();
   const { sources, sttOptions, setSources } = useLiveCopilotPrefs();
 
-  const [exchange, setExchange] = useState<Exchange | null>(null);
+  const [liveExchange, setExchange] = useState<Exchange | null>(null);
+  const [pinnedScreenExchange, setPinnedScreenExchange] = useState<Exchange | null>(null);
+  const [activeViewTab, setActiveViewTab] = useState<'live' | 'screen'>('live');
+  const [exchangeArchive, setExchangeArchive] = useState<Exchange[]>([]);
+  const [historyCursor, setHistoryCursor] = useState<number | null>(null);
+  const lastArchivedLiveIdRef = useRef<string | undefined>(undefined);
   const screenExchangeOwnerRef = useRef<{ generation: number; lastAnswerId: string | undefined } | null>(null);
+
+  const archiveCompletedExchange = useCallback((entry: Exchange) => {
+    const trimmed = entry.text.trim();
+    if (!trimmed || entry.streaming) return;
+    const snapshot: Exchange = { ...entry, streaming: false };
+    setExchangeArchive((prev) => {
+      const last = prev[prev.length - 1];
+      if (last && last.text === snapshot.text && last.request === snapshot.request && last.label === snapshot.label) {
+        return prev;
+      }
+      return [...prev.slice(-39), snapshot];
+    });
+  }, []);
+
+  useEffect(() => {
+    if (
+      liveExchange?.screenRequestGeneration != null &&
+      pinnedScreenExchange?.screenRequestGeneration === liveExchange.screenRequestGeneration &&
+      pinnedScreenExchange.streaming &&
+      !liveExchange.streaming
+    ) {
+      setPinnedScreenExchange((prev) => (prev ? { ...prev, streaming: false } : prev));
+    }
+  }, [liveExchange, pinnedScreenExchange]);
+
+  const exchange =
+    historyCursor !== null
+      ? (exchangeArchive[historyCursor] ?? liveExchange)
+      : activeViewTab === 'screen' && pinnedScreenExchange
+        ? pinnedScreenExchange
+        : liveExchange;
+  const livePendingNotice =
+    (forcePhase === 'finalizing-transcript' || forcePhase === 'waiting-first-token') &&
+    Boolean(exchange?.text.trim()) &&
+    !exchange?.streaming;
   const smart = false;
   const [menuOpen, setMenuOpen] = useState(false);
   const [modesOpen, setModesOpen] = useState(false);
@@ -520,7 +560,17 @@ export default function OverlayPage() {
           stagedFrame = screenTaskRuntime.frames.stage(capturedImage);
           previousImages = stagedFrame.previousFrames;
           screenAssistDiagnostics.captured(diagnosticId, image);
+          setHistoryCursor(null);
+          setActiveViewTab('screen');
           setExchange({
+            label: t('overlay.action.screen'),
+            request: displayRequest,
+            text: '',
+            streaming: true,
+            screenRequestGeneration: requestGeneration,
+            image,
+          });
+          setPinnedScreenExchange({
             label: t('overlay.action.screen'),
             request: displayRequest,
             text: '',
@@ -539,6 +589,7 @@ export default function OverlayPage() {
             }
             screenOutputCommitted = true;
           }
+          setPinnedScreenExchange((prev) => (prev ? { ...prev, text: prev.text + chunk } : prev));
           setExchange((prev) => (prev ? { ...prev, text: prev.text + chunk } : prev));
         },
         startStream: (capturedImage, handlers) => {
@@ -632,7 +683,16 @@ export default function OverlayPage() {
                 : Boolean(continuityContext),
             });
             markScreenTaskAvailable();
-            setExchange((prev) => (prev ? { ...prev, ...presentation } : prev));
+            const settledScreen: Exchange = {
+              label: t('overlay.action.screen'),
+              request: displayRequest,
+              screenRequestGeneration: requestGeneration,
+              image,
+              ...presentation,
+            };
+            setPinnedScreenExchange(settledScreen);
+            setExchange((prev) => (prev ? { ...prev, ...presentation } : settledScreen));
+            archiveCompletedExchange(settledScreen);
             setUsageLog((log) => [
               ...log,
               { label: t('overlay.action.screen'), request: displayRequest, text: terminalResult.answer, image },
@@ -648,6 +708,9 @@ export default function OverlayPage() {
               setExchange(null);
               setNotice(message);
             } else {
+              setPinnedScreenExchange((prev) =>
+                prev && prev.screenRequestGeneration === requestGeneration ? { ...prev, ...presentation } : prev,
+              );
               setExchange((prev) =>
                 prev ? { ...prev, ...presentation } : prev,
               );
@@ -692,6 +755,7 @@ export default function OverlayPage() {
       sessionId,
       forceGeneration,
       answerHistory,
+      archiveCompletedExchange,
       transcriptContext,
       t,
     ],
@@ -747,12 +811,17 @@ export default function OverlayPage() {
   useEffect(() => {
     if (!forceGeneration) return;
     if (forcePhase === 'finalizing-transcript' || forcePhase === 'waiting-first-token') {
-      setExchange({
-        label: 'Live',
-        request: currentQuestion || t('overlay.forceRequest'),
-        text: '',
-        streaming: true,
-      });
+      setHistoryCursor(null);
+      setExchange((prev) => (
+        prev && prev.text.trim()
+          ? prev
+          : {
+              label: 'Live',
+              request: currentQuestion || t('overlay.forceRequest'),
+              text: '',
+              streaming: true,
+            }
+      ));
     }
   }, [forceGeneration, forcePhase, currentQuestion, t]);
 
@@ -788,8 +857,29 @@ export default function OverlayPage() {
       forcePhase === 'finalizing-transcript' ||
       forcePhase === 'waiting-first-token' ||
       forcePhase === 'streaming';
-    setExchange({ label: 'Live', request: question, text: view.text, streaming: pending });
+    if (!view.text.trim() && pending) {
+      setExchange((prev) => (
+        prev && prev.text.trim()
+          ? prev
+          : { label: 'Live', request: question, text: view.text, streaming: pending }
+      ));
+      return;
+    }
+    const nextLive: Exchange = { label: 'Live', request: question, text: view.text, streaming: pending };
+    setHistoryCursor(null);
+    setActiveViewTab('live');
+    setExchange(nextLive);
+    if (!pending && lastEntry?.id && lastEntry.spoken && lastArchivedLiveIdRef.current !== lastEntry.id) {
+      lastArchivedLiveIdRef.current = lastEntry.id;
+      archiveCompletedExchange({
+        label: 'Live',
+        request: lastEntry.question || question,
+        text: lastEntry.spoken,
+        streaming: false,
+      });
+    }
   }, [
+    archiveCompletedExchange,
     streamText,
     streaming,
     forceGeneration,
@@ -802,14 +892,39 @@ export default function OverlayPage() {
     t,
   ]);
 
+  const navigateAnswerHistory = useCallback((direction: -1 | 1) => {
+    if (exchangeArchive.length === 0) return;
+    setHistoryCursor((current) => {
+      if (direction < 0) {
+        if (current === null) {
+          const last = exchangeArchive[exchangeArchive.length - 1];
+          const showingLast = Boolean(
+            exchange && last && exchange.text === last.text && exchange.request === last.request,
+          );
+          if (showingLast && exchangeArchive.length > 1) return exchangeArchive.length - 2;
+          return exchangeArchive.length - 1;
+        }
+        return Math.max(0, current - 1);
+      }
+      if (current === null) return null;
+      if (current >= exchangeArchive.length - 1) return null;
+      return current + 1;
+    });
+  }, [exchange, exchangeArchive]);
+
   const closeExchange = useCallback(() => {
     screenExchangeOwnerRef.current = null;
     resetScreenTaskContext();
+    setHistoryCursor(null);
+    setActiveViewTab('live');
+    setPinnedScreenExchange(null);
     setExchange(null);
   }, [resetScreenTaskContext]);
 
   const startNewScreenTask = useCallback(() => {
     resetScreenTaskContext();
+    setHistoryCursor(null);
+    setPinnedScreenExchange(null);
     setExchange(null);
     setNotice('');
     runScreenAssist('', smart ? 'deep' : 'general', undefined, 'manual', undefined, 'new');
@@ -1202,6 +1317,12 @@ export default function OverlayPage() {
         scrollOverlayContent(e.key === 'ArrowDown' ? 1 : -1);
         return;
       }
+      // Навигация по прошлым ответам: Ctrl+Shift+←/→.
+      if (mod && e.shiftKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+        e.preventDefault();
+        navigateAnswerHistory(e.key === 'ArrowRight' ? 1 : -1);
+        return;
+      }
       if (mod && e.shiftKey && e.key === 'Enter') {
         e.preventDefault();
         if (e.repeat) return;
@@ -1245,7 +1366,7 @@ export default function OverlayPage() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [menuOpen, exchange, recap, submitCandidateFollowUp, submitForcedAnswer, submitForcedScreenAnswer, closeExchange, scrollOverlayContent, stopSession]);
+  }, [menuOpen, exchange, recap, submitCandidateFollowUp, submitForcedAnswer, submitForcedScreenAnswer, closeExchange, scrollOverlayContent, navigateAnswerHistory, stopSession]);
 
   useEffect(
     () => window.electronAPI?.overlay.onForceAnswer?.(() => submitForcedAnswer('global')),
@@ -1265,6 +1386,11 @@ export default function OverlayPage() {
   useEffect(
     () => window.electronAPI?.overlay.onScroll?.((direction) => scrollOverlayContent(direction)),
     [scrollOverlayContent],
+  );
+
+  useEffect(
+    () => window.electronAPI?.overlay.onNavigateHistory?.((direction) => navigateAnswerHistory(direction)),
+    [navigateAnswerHistory],
   );
 
   // Клик мимо меню — закрыть.
@@ -1309,6 +1435,7 @@ export default function OverlayPage() {
     { labelKey: 'overlay.kb.stop', keys: 'Ctrl+Shift+\\', d: 'M6 6h12v12H6z' },
     { labelKey: 'overlay.kb.move', keys: 'Ctrl+↑↓←→', d: 'M5 9 2 12l3 3|M9 5l3-3 3 3|M15 19l-3 3-3-3|M19 9l3 3-3 3|M2 12h20|M12 2v20' },
     { labelKey: 'overlay.kb.scroll', keys: 'Ctrl+Shift+↑↓', d: 'M8 7l4-4 4 4|M8 17l4 4 4-4' },
+    { labelKey: 'overlay.kb.history', keys: 'Ctrl+Shift+←→', d: 'M15 18l-6-6 6-6|M9 6l6 6-6 6' },
     { labelKey: 'overlay.kb.resize', keys: 'Ctrl +/−', d: 'M15 3h6v6|M9 21H3v-6|M21 3l-7 7|M3 21l7-7' },
     { labelKey: 'overlay.kb.transcript', keys: 'Ctrl+/', d: 'M4 6h16|M4 12h16|M4 18h10' },
     { labelKey: 'overlay.kb.clickThrough', keys: 'Ctrl+Alt+0', d: 'M4 12h16|M12 4v16|M4 4l16 16' },
@@ -1941,6 +2068,71 @@ export default function OverlayPage() {
                 className="ovl-card ovl-response motion-safe:animate-scale-in"
                 data-overlay-hit="true"
               >
+                {(pinnedScreenExchange || exchangeArchive.length > 1 || historyCursor !== null || livePendingNotice) && (
+                  <div className="mb-2 flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-1.5 text-[11px]">
+                    <div className="flex items-center gap-1">
+                      {pinnedScreenExchange && (
+                        <>
+                          <button
+                            type="button"
+                            className={`rounded-md px-2 py-0.5 font-semibold transition ${
+                              historyCursor === null && activeViewTab === 'live'
+                                ? 'bg-emerald-500/25 text-emerald-200'
+                                : 'text-white/65 hover:bg-white/10 hover:text-white'
+                            }`}
+                            onClick={() => { setHistoryCursor(null); setActiveViewTab('live'); }}
+                          >
+                            Live{streaming ? ' ●' : ''}
+                          </button>
+                          <button
+                            type="button"
+                            className={`rounded-md px-2 py-0.5 font-semibold transition ${
+                              historyCursor === null && activeViewTab === 'screen'
+                                ? 'bg-emerald-500/25 text-emerald-200'
+                                : 'text-white/65 hover:bg-white/10 hover:text-white'
+                            }`}
+                            onClick={() => { setHistoryCursor(null); setActiveViewTab('screen'); }}
+                          >
+                            Код с экрана
+                          </button>
+                        </>
+                      )}
+                      {livePendingNotice && (
+                        <span className="ml-1 inline-flex items-center gap-1 rounded-md bg-amber-400/15 px-1.5 py-0.5 text-[10.5px] font-medium text-amber-200">
+                          <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-300" />
+                          {forcePhase === 'finalizing-transcript' ? 'Жду расшифровку…' : 'Готовлю ответ…'}
+                        </span>
+                      )}
+                    </div>
+                    {(exchangeArchive.length > 1 || historyCursor !== null) && (
+                      <div className="flex items-center gap-1 text-white/75" title="Прошлый / следующий ответ (Ctrl+Shift+← / →)">
+                        <button
+                          type="button"
+                          className="rounded px-1.5 py-0.5 hover:bg-white/10 disabled:opacity-35"
+                          aria-label="Предыдущий ответ"
+                          disabled={historyCursor === 0}
+                          onClick={() => navigateAnswerHistory(-1)}
+                        >
+                          ←
+                        </button>
+                        <span className="min-w-[34px] text-center text-[10.5px] tabular-nums text-white/70">
+                          {historyCursor !== null
+                            ? `${historyCursor + 1}/${exchangeArchive.length}`
+                            : `${exchangeArchive.length}/${exchangeArchive.length}`}
+                        </span>
+                        <button
+                          type="button"
+                          className="rounded px-1.5 py-0.5 hover:bg-white/10 disabled:opacity-35"
+                          aria-label="Следующий ответ"
+                          disabled={historyCursor === null}
+                          onClick={() => navigateAnswerHistory(1)}
+                        >
+                          →
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
                 <div className="mb-2 flex items-start justify-between gap-3">
                   <button
                     type="button"
@@ -2007,7 +2199,9 @@ export default function OverlayPage() {
               <div className="ovl-status" role="status">
                 <span>{sourceHealthWarning === 'system_capture_failed'
                   ? t('overlay.sourceHealth.systemFailed')
-                  : t('overlay.sourceHealth.systemSilent')}</span>
+                  : window.electronAPI?.platform !== 'darwin'
+                    ? t('overlay.sourceHealth.systemSilent')
+                    : t('overlay.sourceHealth.systemSilentMac')}</span>
                 {window.electronAPI?.platform === 'darwin' && (
                   <button
                     type="button"

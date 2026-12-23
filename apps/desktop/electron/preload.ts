@@ -272,6 +272,11 @@ const api = {
       ipcRenderer.on('overlay:scroll', handler);
       return () => ipcRenderer.removeListener('overlay:scroll', handler);
     },
+    onNavigateHistory: (cb: (direction: -1 | 1) => void) => {
+      const handler = (_event: unknown, direction: -1 | 1) => cb(direction);
+      ipcRenderer.on('overlay:navigate-history', handler);
+      return () => ipcRenderer.removeListener('overlay:navigate-history', handler);
+    },
   },
   window: {
     setSkipTaskbar: (skip: boolean) => ipcRenderer.invoke('window:setSkipTaskbar', skip),

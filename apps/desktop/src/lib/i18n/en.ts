@@ -904,6 +904,7 @@ export const en: Record<I18nKey, string> = {
   'overlay.clickThroughTip': 'Passes all clicks through the overlay. Ctrl+Alt+0 (zero) toggles the mode and restores control. Ctrl+Alt+O (letter O) also works',
   'overlay.clickThrough': 'Click through overlay',
   'overlay.kb.clickThrough': 'Toggle click-through mode',
+  'overlay.kb.history': 'Previous / next answer',
   'overlay.opacity': 'Opacity',
   'overlay.modes': 'Modes',
   'overlay.manageModes': '✎ Manage modes',
@@ -922,6 +923,8 @@ export const en: Record<I18nKey, string> = {
   'overlay.thinking': 'Thinking…',
   'overlay.transcriptEmpty': 'Start recording (● in the pill) — lines will appear here.',
   'overlay.sourceHealth.systemSilent':
+    'No system audio detected. Make sure your call uses the default system audio output device.',
+  'overlay.sourceHealth.systemSilentMac':
     'No system audio detected. On macOS, check Screen & System Audio Recording access.',
   'overlay.sourceHealth.systemFailed':
     'System audio disconnected: the other person on the computer is not being recorded. Check the audio source, then stop and restart recording.',

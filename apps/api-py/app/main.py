@@ -112,7 +112,7 @@ class ScreenAssistRequestSizeLimitMiddleware:
                 await _screen_request_too_large_response()(scope, receive, send)
 
 
-app = FastAPI(title="SkillCue API", version="0.1.19")
+app = FastAPI(title="SkillCue API", version="0.1.20")
 
 app.add_middleware(
     CORSMiddleware,

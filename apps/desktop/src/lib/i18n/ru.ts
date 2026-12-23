@@ -908,6 +908,7 @@ export const ru = {
   'overlay.clickThroughTip': 'Полностью пропускает клики сквозь оверлей. Ctrl+Alt+0 (цифра ноль) включает режим и возвращает управление. Ctrl+Alt+O (латинская буква) также работает',
   'overlay.clickThrough': 'Клики сквозь оверлей',
   'overlay.kb.clickThrough': 'Включить / выключить клики сквозь оверлей',
+  'overlay.kb.history': 'Прошлый / следующий ответ',
   'overlay.opacity': 'Прозрачность',
   'overlay.modes': 'Режимы',
   'overlay.manageModes': '✎ Управлять режимами',
@@ -926,6 +927,8 @@ export const ru = {
   'overlay.thinking': 'Думаю…',
   'overlay.transcriptEmpty': 'Запустите запись (● в пилле) — реплики появятся здесь.',
   'overlay.sourceHealth.systemSilent':
+    'Системный звук не поступает. Проверьте, что в Zoom или браузере выбран тот же вывод звука по умолчанию, что и в системе.',
+  'overlay.sourceHealth.systemSilentMac':
     'Системный звук не поступает. На macOS проверьте доступ к записи экрана и системного аудио.',
   'overlay.sourceHealth.systemFailed':
     'Системный звук отключился: голос собеседника с компьютера не записывается. Проверьте источник звука, затем остановите и снова начните запись.',

@@ -764,6 +764,9 @@ function createOverlayWindow(): BrowserWindow {
       scroll: (direction) => {
         if (!win.webContents.isDestroyed()) win.webContents.send('overlay:scroll', direction);
       },
+      navigateHistory: (direction) => {
+        if (!win.webContents.isDestroyed()) win.webContents.send('overlay:navigate-history', direction);
+      },
       step: 40,
     },
     {

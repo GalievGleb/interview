@@ -10,6 +10,7 @@ interface ShortcutRegistry {
 export interface OverlayMoveShortcuts {
   move(dx: number, dy: number): void;
   scroll?(direction: -1 | 1): void;
+  navigateHistory?(direction: -1 | 1): void;
   step?: number;
 }
 
@@ -29,6 +30,11 @@ const SCROLL_ACCELERATORS = [
   ['CommandOrControl+Shift+Down', 1],
 ] as const;
 
+const HISTORY_ACCELERATORS = [
+  ['CommandOrControl+Shift+Left', -1],
+  ['CommandOrControl+Shift+Right', 1],
+] as const;
+
 const CLICK_THROUGH_ACCELERATORS = ['CommandOrControl+Alt+0', 'CommandOrControl+Alt+O'] as const;
 
 export function bindOverlayShortcutLifecycle(
@@ -44,6 +50,9 @@ export function bindOverlayShortcutLifecycle(
       for (const [accelerator] of MOVE_ACCELERATORS) shortcuts.unregister(accelerator);
       if (moveShortcuts.scroll) {
         for (const [accelerator] of SCROLL_ACCELERATORS) shortcuts.unregister(accelerator);
+      }
+      if (moveShortcuts.navigateHistory) {
+        for (const [accelerator] of HISTORY_ACCELERATORS) shortcuts.unregister(accelerator);
       }
     }
     if (clickThroughShortcut) {
@@ -74,6 +83,15 @@ export function bindOverlayShortcutLifecycle(
             shortcuts.register(accelerator, () => moveShortcuts.scroll?.(direction));
           } catch {
             // Scrolling inside the focused overlay remains available.
+          }
+        }
+      }
+      if (moveShortcuts.navigateHistory) {
+        for (const [accelerator, direction] of HISTORY_ACCELERATORS) {
+          try {
+            shortcuts.register(accelerator, () => moveShortcuts.navigateHistory?.(direction));
+          } catch {
+            // History navigation inside the focused overlay remains available.
           }
         }
       }
