@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import os
 from datetime import UTC, datetime
+from typing import Any, cast
 
-from sqlalchemy import func
+from sqlalchemy import func, update
+from sqlalchemy.dialects.sqlite import insert
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 
 from app.core.errors import AppError
@@ -29,6 +32,7 @@ _FIRST_RUN_KEY = "first_run_at"
 _LICENSE_KEY = "license_key"
 _MANAGED_LICENSE_KEY = "managed_license_key"
 _LIVE_SECONDS_KEY = "live_seconds_used"
+_USAGE_MIGRATION_KEY = "api_usage_account_scope_v1"
 
 
 def _meta(db: Session, key: str) -> str | None:
@@ -49,12 +53,49 @@ def month_start() -> datetime:
     return now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
 
 
-def month_tokens_used(db: Session) -> int:
-    row = (
-        db.query(func.sum(ApiUsage.tokens_in) + func.sum(ApiUsage.tokens_out))
-        .filter(ApiUsage.ts >= month_start())
-        .one()
+def capture_usage_account_id(db: Session) -> str | None:
+    """Capture the signed owner before awaiting a provider; never infer from email."""
+    if os.environ.get("SKILLCUE_BUILD_CHANNEL", "").strip().lower() == "dev":
+        return None
+    _, payload = select_effective_license(_meta(db, _MANAGED_LICENSE_KEY), None)
+    return str(payload["account_id"]) if payload else None
+
+
+def migrate_legacy_usage(db: Session) -> bool:
+    """Adopt old NULL owners once, in the caller's license-change transaction.
+
+    Without a currently verified managed key the history remains unassigned.
+    The marker still closes migration, so a future account cannot inherit it.
+    SQLite's unique insert serializes competing migration attempts.
+    """
+    if db.get(AppMeta, _USAGE_MIGRATION_KEY) is not None:
+        return False
+    owner = capture_usage_account_id(db)
+    claimed = cast(
+        CursorResult[Any],
+        db.execute(
+            insert(AppMeta)
+            .values(key=_USAGE_MIGRATION_KEY, value=owner or "unassigned")
+            .on_conflict_do_nothing(index_elements=[AppMeta.key])
+        ),
     )
+    if claimed.rowcount != 1:
+        return False
+    if owner is not None:
+        db.execute(update(ApiUsage).where(ApiUsage.user_id.is_(None)).values(user_id=owner))
+    return True
+
+
+def month_tokens_used(db: Session) -> int:
+    owner = capture_usage_account_id(db)
+    if owner is not None and migrate_legacy_usage(db):
+        db.commit()
+    query = db.query(func.sum(ApiUsage.tokens_in) + func.sum(ApiUsage.tokens_out)).filter(
+        ApiUsage.ts >= month_start()
+    )
+    if owner is not None:
+        query = query.filter(ApiUsage.user_id == owner)
+    row = query.one()
     return int(row[0] or 0)
 
 

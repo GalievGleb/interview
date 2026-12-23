@@ -14,6 +14,11 @@ on:
           - windows
           - all
         default: macos
+      release_tag:
+        description: Target GitHub release tag (defaults to branch/tag ref name)
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: write # electron-builder publishes the release artifacts
@@ -197,12 +202,15 @@ jobs:
         working-directory: apps/desktop
         run: |
           app_bin=$(find release -path '*/SkillCue.app/Contents/MacOS/SkillCue' -type f -print -quit)
+          app_bundle=$(dirname "$(dirname "$(dirname "$app_bin")")")
           backend_bin=$(find release -path '*/SkillCue.app/Contents/Resources/backend/skillcue-backend' -type f -print -quit)
           test -n "$app_bin"
           test -x "$backend_bin"
-          info_plist=$(dirname "$(dirname "$app_bin")")/Info.plist
+          info_plist="$app_bundle/Contents/Info.plist"
           test "$(plutil -extract NSMicrophoneUsageDescription raw "$info_plist")" != ''
           test "$(plutil -extract NSAudioCaptureUsageDescription raw "$info_plist")" != ''
+          codesign --verify --deep --strict "$app_bundle"
+          codesign -d --entitlements :- "$app_bundle" | grep -q 'com.apple.security.device.audio-input'
           file "$app_bin" | grep -q '${{ matrix.binary_arch }}'
           file "$backend_bin" | grep -q '${{ matrix.binary_arch }}'
           "$app_bin" --disable-gpu > packaged-smoke.log 2>&1 &
@@ -221,13 +229,27 @@ jobs:
           done
           if [ "$ok" != '1' ]; then cat packaged-smoke.log; exit 1; fi
 
+      - name: Compute macOS DMG checksum
+        working-directory: apps/desktop
+        run: |
+          dmg='release/SkillCue-macOS-${{ matrix.arch }}.dmg'
+          shasum -a 256 "$dmg" > "$dmg.sha256"
+
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: skillcue-macos-${{ matrix.arch }}
+          path: |
+            apps/desktop/release/SkillCue-macOS-${{ matrix.arch }}.dmg
+            apps/desktop/release/SkillCue-macOS-${{ matrix.arch }}.dmg.sha256
+
       - name: Publish macOS DMG and checksum
         working-directory: apps/desktop
         env:
           GH_TOKEN: ${{ secrets.SCILLCUE_RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          TARGET_TAG: ${{ inputs.release_tag || github.ref_name }}
         run: |
           dmg='release/SkillCue-macOS-${{ matrix.arch }}.dmg'
-          shasum -a 256 "$dmg" > "$dmg.sha256"
-          gh release upload "$GITHUB_REF_NAME" "$dmg" "$dmg.sha256" \
-            --repo GalievGleb/SkillCue \
+          gh release upload "$TARGET_TAG" "$dmg" "$dmg.sha256" \
+            --repo adelinaa1997-a11y/SkillCue \
             --clobber

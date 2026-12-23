@@ -225,6 +225,7 @@ test('live utterances reserve audio quota without applying the new-session rate 
       },
     } as never,
     {} as never,
+    {} as never,
   );
 
   try {

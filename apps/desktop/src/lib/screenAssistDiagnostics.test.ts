@@ -8,6 +8,7 @@ import {
   freezeTimeoutScreenPartial,
   mergeDebugBundles,
 } from './screenAssistDiagnostics';
+import { ScreenTaskStateMemory, screenAnswerSensitive } from './screenTaskStateMemory';
 
 function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
   let resolve!: (value: T) => void;
@@ -32,6 +33,68 @@ function bundle(marker: string): DebugBundle {
 }
 
 describe('ScreenAssistDiagnostics', () => {
+  it('excludes a retained browser document answer from automatic and exported diagnostics', () => {
+    const now = 1_000;
+    const image = 'data:image/jpeg;base64,QUJD';
+    const privateText = 'PRIVATE_BROWSER_TASK_SENTINEL';
+    const document = {
+      version: 1, captureId: 'capture-1', tabId: 8, documentId: 'task-1',
+      url: 'https://example.com/task', title: 'Task', revision: 'rev-1',
+      capturedAtMs: now, completeness: 'complete', issues: [],
+      documents: [{ id: 'statement', role: 'statement', label: 'Task',
+        language: 'text', text: privateText }],
+    };
+    const state = JSON.stringify({
+      version: 1, task_kind: 'code', response_kind: 'code_solution',
+      correction_mode: 'accumulate', requirements: { objective: 'Solve task' },
+      frames: [{ digest: { sha256: 'same-frame' } }], ledger: [],
+      browser_task_document: document,
+      ttl: { created_at_ms: now - 1, updated_at_ms: now, expires_at_ms: now + 60_000 },
+    });
+    const memory = new ScreenTaskStateMemory(() => now);
+    const diagnostics = new ScreenAssistDiagnostics(() => now);
+    const first = memory.beginRequest('new');
+    const firstId = diagnostics.request({
+      id: 'fresh', generation: 1, trigger: 'manual', mode: 'deep', effectiveQuestion: 'Solve',
+    });
+    diagnostics.captured(firstId, image);
+    diagnostics.done(firstId, { answer: 'Initial answer' });
+    expect(memory.commit(first.generation, state)).toBe(true);
+
+    const correction = memory.beginRequest('continue');
+    expect(correction.taskState).toBe(state);
+    const correctionId = diagnostics.request({
+      id: 'correction', generation: 2, trigger: 'manual', mode: 'deep',
+      effectiveQuestion: 'Clarify the same task',
+    });
+    diagnostics.captured(correctionId, image);
+    // No fresh browser document: the validated lease is the only sensitivity signal.
+    diagnostics.done(correctionId, {
+      answer: `Clarification: ${privateText}`,
+      answerSensitive: screenAnswerSensitive(false, correction),
+    });
+    const automatic = diagnostics.snapshot();
+    expect(automatic.entries.map(entry => entry.status)).toEqual(['done', 'done']);
+    expect(JSON.stringify(automatic)).not.toContain(privateText);
+    const exported = bundle('export');
+    exported.extra = { ...exported.extra, screenAssists: automatic.entries };
+    expect(JSON.stringify(mergeDebugBundles(null, exported))).not.toContain(privateText);
+  });
+
+  it('keeps browser document answers out of automatic diagnostic snapshots', () => {
+    const diagnostics = new ScreenAssistDiagnostics(() => 1_000);
+    const id = diagnostics.request({
+      id: 'browser-screen', generation: 1, trigger: 'manual',
+      mode: 'deep', effectiveQuestion: 'Solve this task',
+    });
+    diagnostics.done(id, {
+      answer: 'FINAL_CONDITION_AFTER_10000',
+      answerSensitive: true,
+    });
+    const serialized = JSON.stringify(diagnostics.snapshot());
+    expect(serialized).not.toContain('FINAL_CONDITION_AFTER_10000');
+    expect(diagnostics.snapshot().entries[0].status).toBe('done');
+  });
   it('records request, capture, first output, and done once without retaining image data', () => {
     let now = 10_000;
     const diagnostics = new ScreenAssistDiagnostics(() => now);

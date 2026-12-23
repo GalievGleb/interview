@@ -813,6 +813,17 @@ export const ru = {
   'overlay.copiedTick': 'Скопировано ✓',
   'overlay.forceRequest': 'Последний вопрос · Подсказка',
   'overlay.forceUnavailable': 'Нет новой реплики для отправки',
+  'overlay.screenDetailsUnavailable': 'Детали экрана недоступны. Ответ строится по общему снимку; мелкий текст может читаться хуже.',
+  'overlay.browserTaskPartial': 'Текст задачи из Chrome доступен частично. Ответ опирается на доступный текст и снимок.',
+  'overlay.browserMissingStatement': 'Не найдено полное условие задачи.',
+  'overlay.browserMissingSchema': 'Недоступны связи графической схемы.',
+  'overlay.browserEmptySection': 'Один из разделов задачи или редакторов пуст.',
+  'overlay.browserMissingEditor': 'Полное содержимое редактора недоступно.',
+  'overlay.browserUnsupportedSection': 'Один из разделов задачи использует неподдерживаемый формат.',
+  'overlay.browserMissingFrame': 'Содержимое вложенной страницы недоступно.',
+  'overlay.browserMissingSections': 'Не найдены доступные текстовые разделы задачи.',
+  'overlay.browserDocumentLimit': 'Часть содержимого превышает ограничения захвата.',
+  'overlay.browserTaskUnavailable': 'Текст задачи из Chrome недоступен. Ответ строится по снимку.',
   'overlay.me': 'Я',
   'overlay.interviewer': 'Интервьюер',
   'overlay.meColon': 'Я: ',
@@ -916,6 +927,8 @@ export const ru = {
   'overlay.transcriptEmpty': 'Запустите запись (● в пилле) — реплики появятся здесь.',
   'overlay.sourceHealth.systemSilent':
     'Системный звук не поступает. На macOS проверьте доступ к записи экрана и системного аудио.',
+  'overlay.sourceHealth.systemFailed':
+    'Системный звук отключился: голос собеседника с компьютера не записывается. Проверьте источник звука, затем остановите и снова начните запись.',
 
   // Общее
   'common.error': 'Ошибка',
@@ -991,6 +1004,10 @@ export const ru = {
   'backup.cancel': 'Не восстанавливать',
   'backup.restarting': 'Данные восстановлены. SkillCue перезапускается…',
   'backup.error': 'Не удалось обработать резервную копию.',
+  'backup.restartFailed': 'Данные восстановлены, но перезапуск не удался. Оставьте окно открытым и повторите перезапуск.',
+  'backup.retryRestart': 'Перезапустить SkillCue',
+  'backup.recoveryRequired': 'Не удалось полностью вернуть настройки. Скачайте прежние настройки для восстановления перед закрытием окна.',
+  'backup.downloadRecovery': 'Скачать прежние настройки',
 
   // Настройки — сайдбар (справка/выход)
   'settings.report.collecting': 'Собираю отчёт…',
@@ -1234,6 +1251,10 @@ export const ru = {
   'license.plan.max': 'Max — всё включено',
   'license.activated': 'Лицензия активирована',
   'license.activateError': 'Не удалось активировать ключ',
+  'license.accountMismatch': 'Ключ выпущен для другого аккаунта. Войдите с email, на который оформлен ключ.',
+  'license.signInRequired': 'Войдите в аккаунт, на который оформлен ключ, и повторите активацию.',
+  'license.invalidKey': 'Ключ недействителен или срок его действия истёк.',
+  'license.syncFailed': 'Не удалось установить платную лицензию. Проверьте соединение и повторите активацию.',
   'license.trialLeftPre': 'Trial · осталось',
   'license.trialLeftPost': 'мин live',
   'license.trialEnded': 'Пробные минуты закончились',

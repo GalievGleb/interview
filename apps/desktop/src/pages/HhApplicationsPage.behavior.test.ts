@@ -470,7 +470,8 @@ describe('HH applications redesign', () => {
     expect(calendarPageSource).toContain('onPointerEnter={() => extendSlotSelection(dayIndex, slotIndex)}');
     expect(calendarPageSource).toContain('interview-week-selection');
     expect(calendarPageSource).toContain('interview-week-slot__hint');
-    expect(calendarPageSource).toContain(': form ? formatFull(form.startAt) :');
+    // Saved-zone subtitle and selected end time are exercised on the actual
+    // dialog in InterviewCalendarPage.timezone.test.tsx.
     expect(calendarPageSource).toContain('<span className="label">Окончание</span>');
     expect(calendarCssSource).toContain('.interview-week-slot:hover');
     expect(calendarCssSource).toContain('min-width: 786px');

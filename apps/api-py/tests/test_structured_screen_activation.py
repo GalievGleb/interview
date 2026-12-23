@@ -1,5 +1,6 @@
 import asyncio
 import json
+import sys
 
 import pytest
 
@@ -34,9 +35,11 @@ def _events(response) -> list[dict]:
     ]
 
 
+@pytest.mark.parametrize('channel,platform', [('alpha', 'win32'), ('alpha', 'darwin'), ('stable', 'win32'), ('stable', 'darwin')])
 @pytest.mark.parametrize('source,expected', [('auto', 'deepseek/deepseek-v4.1-flash'), ('explicit', 'openai/gpt-5.6-sol')])
-def test_alpha_screen_auto_uses_deepseek_without_overriding_explicit_choice(client, monkeypatch, source, expected):
-    monkeypatch.setenv('SKILLCUE_BUILD_CHANNEL', 'alpha')
+def test_promoted_screen_auto_uses_deepseek_without_overriding_explicit_choice(client, monkeypatch, channel, platform, source, expected):
+    monkeypatch.setenv('SKILLCUE_BUILD_CHANNEL', channel)
+    monkeypatch.setattr(sys, 'platform', platform)
     monkeypatch.setattr(chat_router, '_resolve_chat', lambda *a, **kw: ('openrouter', 'openai/gpt-5.6-sol', source))
     async def capture(**kwargs):
         yield 'data: ' + json.dumps({'type': 'done', 'model': kwargs['model'], 'provider': kwargs['provider']}) + '\n\n'
@@ -47,9 +50,17 @@ def test_alpha_screen_auto_uses_deepseek_without_overriding_explicit_choice(clie
     assert _events(response)[0]['provider'] == 'openrouter'
 
 
-@pytest.mark.parametrize('channel', ['dev', 'stable', 'production', ''])
-def test_non_alpha_screen_auto_retains_previous_model(client, monkeypatch, channel):
+@pytest.mark.parametrize('channel,platform,expected', [
+    ('dev', 'win32', 'openai/gpt-5.6-sol'),
+    ('dev', 'darwin', 'openai/gpt-5.6-sol'),
+    ('stable', 'win32', 'deepseek/deepseek-v4.1-flash'),
+    ('stable', 'darwin', 'deepseek/deepseek-v4.1-flash'),
+    ('production', 'win32', 'openai/gpt-5.6-sol'),
+    ('', 'win32', 'openai/gpt-5.6-sol'),
+])
+def test_screen_auto_model_follows_channel_and_platform(client, monkeypatch, channel, platform, expected):
     monkeypatch.setenv('SKILLCUE_BUILD_CHANNEL', channel)
+    monkeypatch.setattr(sys, 'platform', platform)
     monkeypatch.setattr(chat_router, '_resolve_chat', lambda *a, **kw: ('openrouter', 'qwen/qwen3.5-flash-02-23', 'auto'))
     received = []
     async def capture(*args, **kwargs):
@@ -58,7 +69,7 @@ def test_non_alpha_screen_auto_retains_previous_model(client, monkeypatch, chann
     monkeypatch.setattr(provider_adapter, 'stream_chat', capture)
     response = client.post('/chat/screen/stream', json={'image': 'data:image/png;base64,QUJD', 'question': 'Read the screen'})
     assert response.status_code == 200
-    assert received == ['openai/gpt-5.6-sol']
+    assert received == [expected]
 
 
 @pytest.fixture(autouse=True)
@@ -114,24 +125,31 @@ def _large_valid_cyrillic_state() -> str:
 
 
 @pytest.mark.parametrize(
-    ("build_channel", "client_opt_in", "expected_path"),
+    ("build_channel", "platform", "client_opt_in", "expected_path"),
     [
-        ("alpha", True, "structured"),
-        ("dev", True, "legacy"),
-        ("dev", False, "legacy"),
-        ("stable", True, "legacy"),
-        ("production", True, "legacy"),
-        ("", True, "legacy"),
+        ("alpha", "win32", True, "structured"),
+        ("alpha", "darwin", True, "structured"),
+        ("dev", "win32", True, "legacy"),
+        ("dev", "win32", False, "legacy"),
+        ("dev", "darwin", True, "legacy"),
+        ("stable", "win32", True, "structured"),
+        ("stable", "win32", False, "legacy"),
+        ("stable", "darwin", True, "structured"),
+        ("stable", "darwin", False, "legacy"),
+        ("production", "win32", True, "legacy"),
+        ("", "win32", True, "legacy"),
     ],
 )
-def test_structured_screen_requires_both_alpha_channel_and_client_opt_in(
+def test_structured_screen_requires_eligible_channel_platform_and_client_opt_in(
     client,
     monkeypatch,
     build_channel: str,
+    platform: str,
     client_opt_in: bool,
     expected_path: str,
 ) -> None:
     calls: list[str] = []
+    monkeypatch.setattr(sys, 'platform', platform)
 
     async def fake_structured_stream(**_kwargs):
         calls.append("structured")

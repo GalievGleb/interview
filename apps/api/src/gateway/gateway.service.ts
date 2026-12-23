@@ -134,12 +134,14 @@ const DIRECT_SCREEN_MODELS = new Set(['gpt-5.6-sol', 'gpt-5.6']);
 const OPENROUTER_SCREEN_MODEL = 'deepseek/deepseek-v4.1-flash';
 
 const STRUCTURED_SCREEN_WORKLOAD = 'structured-screen-v1';
+const STRUCTURED_SCREEN_OBSERVATION_MAX_TOKENS = 4_096;
 const STRUCTURED_SCREEN_PHASES = new Set(['observation', 'answer', 'repair']);
 const STRUCTURED_SCREEN_ANSWER_SCHEMAS = new Set([
   'screen_analysis',
   'screen_checklist',
   'screen_direct_answer',
   'screen_execution_result',
+  'screen_python_module',
 ]);
 const STRUCTURED_SCREEN_FORBIDDEN_OPTIONS = [
   'provider',
@@ -288,7 +290,7 @@ function isValidStructuredScreenShape(
 
   if (phase === 'observation') {
     return (
-      hasBoundedCompletionLimit(body, 1_800) &&
+      hasBoundedCompletionLimit(body, STRUCTURED_SCREEN_OBSERVATION_MAX_TOKENS) &&
       hasCurrentImageInput(body.messages) &&
       responseSchemaName(body) === 'screen_task_observation'
     );

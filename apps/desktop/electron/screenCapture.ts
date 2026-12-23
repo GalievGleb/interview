@@ -1,5 +1,59 @@
+import type { BrowserTaskDocument } from './browserTaskDocument';
 export const SCREEN_CAPTURE_THUMBNAIL_SIZE = { width: 1440, height: 900 } as const;
 export const SCREEN_CAPTURE_MAX_JPEG_BYTES = 400_000;
+// Завершаем захват раньше защитного таймаута renderer (10 секунд).
+export const SCREEN_CAPTURE_TIMEOUT_MS = 8_000;
+export const SCREEN_CAPTURE_NATIVE_SIZE = { width: 5120, height: 2880 } as const;
+
+export interface ScreenCaptureBundle {
+  browserTaskDocument?: BrowserTaskDocument;
+  browserTaskIssue?: string;
+  image: string;
+  detailImages: string[];
+  detailStatus: 'complete' | 'unnecessary' | 'unavailable';
+}
+
+export interface NativeDetailImage extends ScreenCaptureImage {
+  crop(rect: { x: number; y: number; width: number; height: number }): ScreenCaptureImage;
+}
+
+/** All crops are native pixels of the very same captured image. */
+export function screenCaptureBundle(source: NativeDetailImage): ScreenCaptureBundle {
+  const image = screenCaptureDataUrl(source);
+  const { width, height } = source.getSize();
+  if (width <= 1440 && height <= 900) {
+    return { image, detailImages: [], detailStatus: 'unnecessary' };
+  }
+  const unavailable: ScreenCaptureBundle = { image, detailImages: [], detailStatus: 'unavailable' };
+  if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0
+    || width > 5120 || height > 2880) return unavailable;
+  const positions = (length: number, tile: number) => {
+    const result = [0];
+    while (result[result.length - 1] + tile < length) {
+      result.push(Math.min(result[result.length - 1] + tile - 64, length - tile));
+    }
+    return result;
+  };
+  const tileWidth = Math.min(width, 1536);
+  const tileHeight = Math.min(height, 1152);
+  const xs = positions(width, tileWidth);
+  const ys = positions(height, tileHeight);
+  if (xs.length * ys.length > 12) return unavailable;
+  try {
+    const tiles = ys.flatMap(y => xs.map(x => source.crop({ x, y, width: tileWidth, height: tileHeight })));
+    for (const quality of [90, 75, 55, 35, 25]) {
+      const jpegs = tiles.map(tile => tile.toJPEG(quality));
+      if (jpegs.some(jpeg => !jpeg.length) || jpegs.reduce((sum, jpeg) => sum + jpeg.length, 0) > 600_000) continue;
+      const detailImages = jpegs.map(jpeg => `data:image/jpeg;base64,${jpeg.toString('base64')}`);
+      if (detailImages.reduce((sum, url) => sum + url.length, 0) <= 800_000) {
+        return { image, detailImages, detailStatus: 'complete' };
+      }
+    }
+  } catch {
+    // Detail failure must not prevent an ordinary overview response.
+  }
+  return unavailable;
+}
 
 const JPEG_QUALITIES = [55, 45, 35, 25] as const;
 const FALLBACK_WIDTHS = [1440, 1200, 1024, 800] as const;
@@ -51,18 +105,33 @@ export async function captureScreenWithoutOverlay<T>(
   capture: () => Promise<T>,
   restoreInactive: () => void,
   settle: () => Promise<void> = waitForOverlayToLeaveDesktop,
+  timeoutMs: number = SCREEN_CAPTURE_TIMEOUT_MS,
 ): Promise<T> {
   const shouldRestore = Boolean(
     overlay && !overlay.isDestroyed() && overlay.isVisible(),
   );
-  if (!shouldRestore || !overlay) return capture();
-
-  overlay.hide();
+  let finished = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  if (shouldRestore) overlay!.hide();
   try {
-    await settle();
-    return await capture();
+    // Единственный владелец finally — ограниченная операция, а не native Promise.
+    // Запоздалое завершение native-захвата не восстанавливает окно нового владельца.
+    const deadline = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        finished = true;
+        reject(new Error('SCREEN_CAPTURE_TIMEOUT'));
+      }, timeoutMs);
+    });
+    const operation = async () => {
+      if (shouldRestore) await settle();
+      if (finished) throw new Error('SCREEN_CAPTURE_TIMEOUT');
+      return capture();
+    };
+    return await Promise.race([operation(), deadline]);
   } finally {
-    if (!overlay.isDestroyed()) restoreInactive();
+    finished = true;
+    clearTimeout(timer);
+    if (shouldRestore && overlay && !overlay.isDestroyed()) restoreInactive();
   }
 }
 

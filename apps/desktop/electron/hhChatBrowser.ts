@@ -183,6 +183,8 @@ const OUTGOING_SELECTOR = '[class*="message_my"], [class*="chat-bubble_outgoing"
 const CHAT_BATCH_SIZE = 4;
 const CHAT_OPEN_TIMEOUT_MS = 5_000;
 const CHAT_RECOVERY_PAGE_LIMIT = 3;
+const CHAT_MESSAGE_TAIL_SIZE = 150;
+const CHAT_MESSAGE_CANDIDATE_SCAN_LIMIT = 450;
 const QUESTIONNAIRE_ROUTE_VERSION = 2;
 
 interface PersistedChatState {
@@ -213,6 +215,7 @@ export interface HhInterviewInvitationNotice {
 
 interface NegotiationSummary {
   index: number;
+  pageIndex?: number;
   key: string;
   vacancyTitle: string;
   companyName: string;
@@ -744,6 +747,13 @@ class HhChatChoiceResolutionError extends Error {
   }
 }
 
+class HhChatOperationCancelledError extends Error {
+  constructor() {
+    super('Проверка сообщений HH была отменена.');
+    this.name = 'HhChatOperationCancelledError';
+  }
+}
+
 export function detectChatDecisionKind(text: string): HhChatDecisionKind | null {
   const value = compactText(text).toLocaleLowerCase('ru');
   if (/(?:^|[^\p{L}])ип(?:$|[^\p{L}])|самозан|смз|гпх|оформлен|договор/iu.test(value)) return 'contract';
@@ -838,6 +848,9 @@ export class HhChatBrowser {
   private replyDate = '';
   private pollTimer: NodeJS.Timeout | null = null;
   private polling = false;
+  private pollOperationRevision = 0;
+  private activePollOwner: number | null = null;
+  private nextPollOwner = 0;
   private lastPollAt: string | null = null;
   private error: string | null = null;
   private activeNegotiations = 0;
@@ -850,6 +863,7 @@ export class HhChatBrowser {
   private confirmedFacts: HhChatFact[] = [];
   private notifiedInterviewMessageIds: Set<string> = new Set();
   private pollCursor = 0;
+  private negotiationPageCursor = 0;
   private accountSessionRevision = 0;
   private decisionDraftPreparation: Promise<void> | null = null;
   private readonly userDataDir: string;
@@ -991,6 +1005,7 @@ export class HhChatBrowser {
     this.ignoredNegotiationKeys.clear();
     this.notifiedInterviewMessageIds.clear();
     this.pollCursor = 0;
+    this.negotiationPageCursor = 0;
     this.persist();
     return this.getState();
   }
@@ -1195,7 +1210,10 @@ export class HhChatBrowser {
       clearTimeout(this.pollTimer);
       this.pollTimer = null;
     }
-    this.polling = false;
+    // Timer ownership and operation ownership are separate. Invalidating the
+    // active operation prevents a late write, while its lock remains held
+    // until that exact async operation reaches its own finally block.
+    this.pollOperationRevision += 1;
   }
 
   dispose(): void {
@@ -1203,10 +1221,12 @@ export class HhChatBrowser {
   }
 
   private scheduleNext(): void {
+    if (this.pollTimer) return;
+    const revision = this.pollOperationRevision;
     this.pollTimer = setTimeout(() => {
       this.pollTimer = null;
       void this.pollOnce().finally(() => {
-        if (this.config.enabled) this.scheduleNext();
+        if (this.config.enabled && revision === this.pollOperationRevision) this.scheduleNext();
       });
     }, this.config.pollIntervalSec * 1000);
   }
@@ -1214,7 +1234,14 @@ export class HhChatBrowser {
   private async pollOnce(explicit = false): Promise<void> {
     if (this.polling) return;
     const accountSessionRevision = this.accountSessionRevision;
-    const accountSessionIsCurrent = () => accountSessionRevision === this.accountSessionRevision;
+    const pollOperationRevision = this.pollOperationRevision;
+    const pollOwner = ++this.nextPollOwner;
+    const accountSessionIsCurrent = () => (
+      accountSessionRevision === this.accountSessionRevision
+      && pollOperationRevision === this.pollOperationRevision
+      && this.activePollOwner === pollOwner
+    );
+    this.activePollOwner = pollOwner;
     this.polling = true;
     this.error = null;
     this.unreadMessages = 0;
@@ -1274,7 +1301,11 @@ export class HhChatBrowser {
         (pending) => !rejectedKeys.has(pending.negotiationKey),
       );
       this.activeNegotiations = negotiations.length;
-      const batch = selectChatPollBatch(negotiations, priorityKeys, this.pollCursor, CHAT_BATCH_SIZE);
+      const batchPriorityKeys = new Set([
+        ...priorityKeys,
+        ...negotiations.filter((item) => item.hasUnread).map((item) => item.key),
+      ]);
+      const batch = selectChatPollBatch(negotiations, batchPriorityKeys, this.pollCursor, CHAT_BATCH_SIZE);
       const ordered = batch.items;
       this.pollCursor = batch.nextCursor;
       const previousConversations = new Map(this.conversations.map(item => [item.key, item]));
@@ -1471,7 +1502,7 @@ export class HhChatBrowser {
           }
           await this.delay(this.config.replyDelaySec * 1000);
           if (!accountSessionIsCurrent()) return;
-          await this.sendChatMessage(frame, scheduling.reply);
+          await this.sendChatMessage(frame, scheduling.reply, accountSessionIsCurrent);
           if (!accountSessionIsCurrent()) return;
           this.seenMessageIds.add(messageId);
           this.recordReply({
@@ -1540,7 +1571,7 @@ export class HhChatBrowser {
           if (automaticAnswer) {
             await this.delay(this.config.replyDelaySec * 1000);
             if (!accountSessionIsCurrent()) return;
-            automaticAnswer = await this.sendChatAnswer(frame, automaticAnswer);
+            automaticAnswer = await this.sendChatAnswer(frame, automaticAnswer, accountSessionIsCurrent);
             if (!accountSessionIsCurrent()) return;
             this.seenMessageIds.add(messageId);
             this.pendingDecisions = this.pendingDecisions.filter((item) => item.messageId !== messageId);
@@ -1760,7 +1791,7 @@ export class HhChatBrowser {
 
         await this.delay(this.config.replyDelaySec * 1000);
         if (!accountSessionIsCurrent()) return;
-        reply = await this.sendChatAnswer(frame, reply);
+        reply = await this.sendChatAnswer(frame, reply, accountSessionIsCurrent);
         if (!accountSessionIsCurrent()) return;
 
         this.seenMessageIds.add(messageId);
@@ -1782,6 +1813,7 @@ export class HhChatBrowser {
           needsUserInput: false,
         });
         } catch (error) {
+          if (error instanceof HhChatOperationCancelledError) return;
           if (error instanceof ChatNotWritableError) {
             console.info(
               `[hh-chat-browser] skipped non-writable chat: ${negotiation.vacancyTitle}`,
@@ -1834,11 +1866,17 @@ export class HhChatBrowser {
         console.warn('[hh-chat-browser] poll error:', this.error);
       }
     } finally {
-      if (accountSessionIsCurrent()) {
-        this.polling = false;
-        await Promise.resolve(this.afterBackgroundAction?.()).catch((error) => {
+      if (this.activePollOwner === pollOwner) {
+        try {
+          if (accountSessionRevision === this.accountSessionRevision) {
+            await this.afterBackgroundAction?.();
+          }
+        } catch (error) {
           console.warn('[hh-chat-browser] could not restore the user tab:', error);
-        });
+        } finally {
+          this.activePollOwner = null;
+          this.polling = false;
+        }
       }
     }
   }
@@ -1851,12 +1889,16 @@ export class HhChatBrowser {
     if (!this.interviewCalendar) return { handled: false };
     if (isRecruiterQuestionnaire(message)) return { handled: false };
     const now = new Date();
-    const analysis = analyzeInterviewMessage(message, now);
+    const analysis = analyzeInterviewMessage(message, now, this.interviewCalendar.getSettings().timezone);
     const previous = this.interviewCalendar.getThread(negotiation.key);
-    if (!analysis.isSchedulingMessage) return { handled: false };
+    const isConfirmation = analysis.isConfirmation || (!analysis.isRejection && !!previous
+      && /^(?:отлично|подходит|согласен|согласна|давайте|да)[.!\s]*$/i.test(message.trim()));
+    if (!analysis.isSchedulingMessage && !isConfirmation
+      && !(analysis.isRejection && (previous || analysis.slots.length > 0))) return { handled: false };
     if (
       !analysis.isCancellation &&
-      !analysis.isConfirmation &&
+      !analysis.isRejection &&
+      !isConfirmation &&
       analysis.slots.length === 0 &&
       !analysis.requestsCandidateAvailability
     ) {
@@ -1886,22 +1928,56 @@ export class HhChatBrowser {
         : { handled: true, consume: true };
     }
 
+    // A rejected date is still parseable. Stop before both confirmation and
+    // recruiter-slot acceptance, and clear the old selection for later replies.
+    if (analysis.isRejection) {
+      this.interviewCalendar.upsertThread({
+        ...threadBase,
+        stage: 'needs_attention',
+        offeredSlots: [],
+        selectedStartAt: undefined,
+        reason: 'Предложенное время отклонено. Нужно уточнить новую дату и время.',
+      });
+      return canReply ? {
+        handled: true,
+        reply: 'Понял. Уточните, пожалуйста, новую дату и время созвона.',
+      } : { handled: true };
+    }
+
     const settings = this.interviewCalendar.getSettings();
     const calendarState = this.interviewCalendar.getState();
-    const existingEventId = calendarState.events.find(
-      (event) => event.negotiationKey === negotiation.key && event.status !== 'cancelled',
-    )?.id;
-    let selected = analysis.slots[0] ?? null;
-    if (analysis.isConfirmation && previous) {
-      selected = analysis.slots[0] ??
-        chooseThreadSlot(message, previous.offeredSlots) ??
-        (previous.selectedStartAt ? new Date(previous.selectedStartAt) : null);
+    const existingEvent = calendarState.events.find(
+      (event) => event.negotiationKey === negotiation.key && event.status !== 'cancelled' && !event.completedAt,
+    );
+    const existingEventId = existingEvent?.id;
+    let selected: Date | null = analysis.slots[0] ?? null;
+    if (isConfirmation) {
+      // An explicit but incomplete/invalid date or time must not turn into a
+      // confirmation of an unrelated offer left over in the thread.
+      const hasUnresolvedDateOrTime = /\d{1,2}[:./-]\d|\d{1,2}\s+(?:январ|феврал|март|апрел|ма[йя]|июн|июл|август|сентябр|октябр|ноябр|декабр)|(?:сегодня|завтра|понедельник|вторник|сред[ау]|четверг|пятниц|суббот|воскресен)|(?:в|после)\s+\d/i.test(message);
+      selected = analysis.slots.length === 1 ? analysis.slots[0]
+        : analysis.slots.length === 0 && !hasUnresolvedDateOrTime && previous ? chooseThreadSlot(message, previous.offeredSlots)
+          : null;
+    }
+
+    if (isConfirmation && !selected) {
+      this.interviewCalendar.upsertThread({
+        ...threadBase,
+        stage: 'needs_attention',
+        offeredSlots: previous?.offeredSlots ?? [],
+        selectedStartAt: undefined,
+        reason: 'Работодатель подтвердил встречу без понятной даты или времени. Бот запросил уточнение.',
+      });
+      return canReply ? {
+        handled: true,
+        reply: 'Спасибо! Уточните, пожалуйста, дату и время созвона, чтобы я точно добавил встречу в календарь.',
+      } : { handled: true };
     }
 
     if (
-      analysis.isConfirmation &&
+      isConfirmation &&
       selected &&
-      (previous?.selectedStartAt === selected.toISOString() ||
+      ((existingEvent?.startAt === selected.toISOString() && previous?.selectedStartAt === selected.toISOString()) ||
         isInterviewSlotAvailable(selected, settings, calendarState.events, settings.defaultDurationMin, now, existingEventId))
     ) {
       this.interviewCalendar.scheduleFromNegotiation({
@@ -1933,19 +2009,6 @@ export class HhChatBrowser {
       // Не помечаем сообщение обработанным: после сохранения доступности
       // следующий опрос сам вернётся к нему и продолжит согласование.
       return { handled: true };
-    }
-
-    if (analysis.isConfirmation && !selected) {
-      this.interviewCalendar.upsertThread({
-        ...threadBase,
-        stage: 'needs_attention',
-        offeredSlots: previous?.offeredSlots ?? [],
-        reason: 'Работодатель подтвердил встречу без понятной даты или времени. Бот запросил уточнение.',
-      });
-      return canReply ? {
-        handled: true,
-        reply: 'Спасибо! Уточните, пожалуйста, дату и время созвона, чтобы я точно добавил встречу в календарь.',
-      } : { handled: true };
     }
 
     if (!canReply) {
@@ -2041,41 +2104,59 @@ export class HhChatBrowser {
     }
   }
 
+  private async visitNegotiationsPage(page: Page, pageIndex: number): Promise<void> {
+    if (this.negotiationPageIndex(page.url()) === pageIndex) return;
+    const target = pageIndex === 0 ? HH_NEGOTIATIONS_URL : `${HH_NEGOTIATIONS_URL}?page=${pageIndex}`;
+    await page.goto(target, { waitUntil: 'domcontentloaded', timeout: 20_000 });
+    await page
+      .locator(NEGOTIATION_ITEM_SELECTOR)
+      .first()
+      .waitFor({ state: 'attached', timeout: 7_000 })
+      .catch(() => undefined);
+  }
+
   private async findNegotiationsPage(
     page: Page,
     priorityKeys: Set<string>,
   ): Promise<NegotiationSummary[]> {
-    let firstPage: NegotiationSummary[] = [];
-    for (let pageIndex = 0; pageIndex < CHAT_RECOVERY_PAGE_LIMIT; pageIndex += 1) {
-      if (this.negotiationPageIndex(page.url()) !== pageIndex) {
-        const target = pageIndex === 0 ? HH_NEGOTIATIONS_URL : `${HH_NEGOTIATIONS_URL}?page=${pageIndex}`;
-        await page.goto(target, { waitUntil: 'domcontentloaded', timeout: 20_000 });
-        await page
-          .locator(NEGOTIATION_ITEM_SELECTOR)
-          .first()
-          .waitFor({ state: 'attached', timeout: 7_000 })
-          .catch(() => undefined);
-      }
-      const negotiations = await this.scrapeNegotiations(page);
-      if (pageIndex === 0) firstPage = negotiations;
-      if (priorityKeys.size === 0 || negotiations.some((item) => priorityKeys.has(item.key))) {
-        return negotiations;
-      }
+    let discoveryPageIndex = this.negotiationPageCursor;
+    await this.visitNegotiationsPage(page, discoveryPageIndex);
+    let discovery = await this.scrapeNegotiations(page, discoveryPageIndex);
+    if (discoveryPageIndex > 0 && discovery.length === 0) {
+      // The first empty later page marks the current end. Wrap discovery to
+      // page zero, but probe beyond the old end again on the next cycle so a
+      // newly added page can become visible without a restart.
+      discoveryPageIndex = 0;
+      await this.visitNegotiationsPage(page, discoveryPageIndex);
+      discovery = await this.scrapeNegotiations(page, discoveryPageIndex);
     }
+    this.negotiationPageCursor = discovery.length > 0 ? discoveryPageIndex + 1 : 0;
+    if (
+      priorityKeys.size === 0
+      || discovery.some((item) => priorityKeys.has(item.key))
+    ) return discovery;
 
-    if (this.negotiationPageIndex(page.url()) !== 0) {
-      await page.goto(HH_NEGOTIATIONS_URL, { waitUntil: 'domcontentloaded', timeout: 20_000 });
-      await page
-        .locator(NEGOTIATION_ITEM_SELECTOR)
-        .first()
-        .waitFor({ state: 'attached', timeout: 7_000 })
-        .catch(() => undefined);
-      return this.scrapeNegotiations(page);
+    // A known pending chat is recovered within the same bounded page window,
+    // but the rotating discovery page stays first so that a permanently
+    // pending first-page item cannot hide later pages forever.
+    for (let pageIndex = 0; pageIndex < CHAT_RECOVERY_PAGE_LIMIT; pageIndex += 1) {
+      if (pageIndex === discoveryPageIndex) continue;
+      await this.visitNegotiationsPage(page, pageIndex);
+      const recovery = await this.scrapeNegotiations(page, pageIndex);
+      if (recovery.some((item) => priorityKeys.has(item.key))) {
+        return [
+          ...discovery,
+          ...recovery.filter((item) => !discovery.some((candidate) => candidate.key === item.key)),
+        ];
+      }
     }
-    return firstPage;
+    return discovery;
   }
 
-  private async scrapeNegotiations(page: Page): Promise<NegotiationSummary[]> {
+  private async scrapeNegotiations(
+    page: Page,
+    pageIndex = this.negotiationPageIndex(page.url()) ?? 0,
+  ): Promise<NegotiationSummary[]> {
     const result: NegotiationSummary[] = [];
     const items = page.locator(NEGOTIATION_ITEM_SELECTOR);
     const count = Math.min(await items.count(), 40);
@@ -2112,6 +2193,7 @@ export class HhChatBrowser {
       const isRejected = isRejectedNegotiationStatus(rejectedDataQa, rejectedLabel);
       result.push({
         index,
+        pageIndex,
         key: `${vacancyTitle}\u0000${companyName}`,
         vacancyTitle,
         companyName,
@@ -2126,6 +2208,9 @@ export class HhChatBrowser {
 
   private async openNegotiation(page: Page, negotiation: NegotiationSummary): Promise<Frame> {
     if (negotiation.isRejected) throw new ChatNotWritableError();
+    if (negotiation.pageIndex !== undefined) {
+      await this.visitNegotiationsPage(page, negotiation.pageIndex);
+    }
     const item = page.locator(NEGOTIATION_ITEM_SELECTOR).nth(negotiation.index);
     const button = item.locator(OPEN_CHAT_SELECTOR).first();
     if ((await button.count().catch(() => 0)) === 0) {
@@ -2168,9 +2253,14 @@ export class HhChatBrowser {
 
   private async scrapeMessages(frame: Frame): Promise<ChatMessage[]> {
     const messages = frame.locator(CHAT_MESSAGE_SELECTOR);
-    const count = Math.min(await messages.count(), 150);
+    const candidateCount = await messages.count();
+    const firstCandidateIndex = Math.max(0, candidateCount - CHAT_MESSAGE_CANDIDATE_SCAN_LIMIT);
     const result: ChatMessage[] = [];
-    for (let index = 0; index < count; index += 1) {
+    for (
+      let index = candidateCount - 1;
+      index >= firstCandidateIndex && result.length < CHAT_MESSAGE_TAIL_SIZE;
+      index -= 1
+    ) {
       const message = messages.nth(index);
       const dataQa = (await message.getAttribute('data-qa', { timeout: 1_000 }).catch(() => '')) ?? '';
       if (!/^chatik-chat-message-\d+$/.test(dataQa)) continue;
@@ -2204,7 +2294,7 @@ export class HhChatBrowser {
         isSystem,
       });
     }
-    return result;
+    return result.reverse();
   }
 
   private async scrapeLastMessage(
@@ -2221,7 +2311,11 @@ export class HhChatBrowser {
     return null;
   }
 
-  private async sendChatMessage(frame: Frame, text: string): Promise<void> {
+  private async sendChatMessage(
+    frame: Frame,
+    text: string,
+    outboundWriteAllowed: () => boolean = () => true,
+  ): Promise<void> {
     const input = frame.locator(CHAT_INPUT_SELECTOR).first();
     try {
       await input.waitFor({ state: 'visible', timeout: 1_500 });
@@ -2230,6 +2324,7 @@ export class HhChatBrowser {
     }
     const beforeIds = new Set((await this.scrapeMessages(frame)).filter((item) => item.isMine).map((item) => item.id));
 
+    if (!outboundWriteAllowed()) throw new HhChatOperationCancelledError();
     await input.fill(text);
     if (compactText(await input.inputValue()) !== compactText(text)) {
       throw new Error('HH не принял текст ответа в поле чата.');
@@ -2241,6 +2336,7 @@ export class HhChatBrowser {
     } catch {
       throw new ChatNotWritableError();
     }
+    if (!outboundWriteAllowed()) throw new HhChatOperationCancelledError();
     await sendButton.click();
 
     const expected = compactText(text);
@@ -2280,7 +2376,11 @@ export class HhChatBrowser {
     return choices;
   }
 
-  private async sendChatAnswer(frame: Frame, text: string): Promise<string> {
+  private async sendChatAnswer(
+    frame: Frame,
+    text: string,
+    outboundWriteAllowed: () => boolean = () => true,
+  ): Promise<string> {
     const normalize = (value: string) => compactText(value).toLocaleLowerCase('ru').replace(/[.!]+$/, '');
     const expected = normalize(text);
     const choices = await this.readReplyChoices(frame);
@@ -2294,6 +2394,7 @@ export class HhChatBrowser {
         (await this.scrapeMessages(frame)).filter((item) => item.isMine).map((item) => item.id),
       );
       // Never fall back to typing after a click: a timeout can mean HH accepted it.
+      if (!outboundWriteAllowed()) throw new HhChatOperationCancelledError();
       await button.click({ timeout: 3_000 });
       const deadline = Date.now() + 12_000;
       while (Date.now() < deadline) {
@@ -2306,7 +2407,7 @@ export class HhChatBrowser {
       throw new Error('HH не подтвердил выбор ответа работодателю.');
     }
     if (choices.length) throw new HhChatChoiceResolutionError();
-    await this.sendChatMessage(frame, text);
+    await this.sendChatMessage(frame, text, outboundWriteAllowed);
     return text;
   }
 

@@ -71,20 +71,22 @@ async def readiness(payload: ReadinessPayload) -> dict:
     if not model or model == "auto":
         model, _ = model_router.resolve_model("fast", available=available)
     started = time.perf_counter()
+    max_tokens, reasoning = provider_adapter.live_stream_options(model)
     answer = await provider_adapter.complete(
         [
             {
                 "role": "system",
-                "content": "Ответь по-русски кратко и технически точно, как помощник на QA-собеседовании.",
+                "content": "Ответь по-русски в 2–3 предложениях, кратко и технически точно, как помощник на QA-собеседовании.",
             },
             {"role": "user", "content": _READINESS_QUESTION},
         ],
         "openrouter",
         model,
-        max_tokens=220,
+        max_tokens=max_tokens,
         temperature=0.1,
         request_timeout_seconds=20,
         max_attempts=1,
+        reasoning=reasoning,
     )
     normalized = answer.strip().lower()
     matched = [term for term in _READINESS_TERMS if term in normalized]

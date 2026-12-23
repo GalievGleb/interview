@@ -7,11 +7,229 @@ mismatch would crash every live answer at runtime.
 
 import asyncio
 import json
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+from types import SimpleNamespace
 
-from app.db.models import AppMeta, Document
+import pytest
+from sqlalchemy import create_engine, event
+from sqlalchemy.orm import sessionmaker
+
+from app.db.models import ApiUsage, AppMeta, Base, Document
 from app.prompts.candidate_profile import PROFILE_PACK_FALLBACK, PROFILE_PACK_HEADER
 from app.prompts.interview_fast import INTERVIEW_PROMPT_STREAM, LIVE_SYSTEM_PROMPT
 from app.services import candidate_profile
+
+
+@pytest.fixture
+def profile_database(tmp_path):
+    """Separate connections with the production WAL/busy-timeout configuration."""
+    path = tmp_path / "profile.sqlite"
+    engine = create_engine(f"sqlite:///{path}", connect_args={"check_same_thread": False})
+
+    @event.listens_for(engine, "connect")
+    def configure(connection, record):
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute("PRAGMA busy_timeout=5000")
+
+    Base.metadata.create_all(engine)
+    sessions = sessionmaker(bind=engine, autoflush=False)
+    with sessions() as seed:
+        seed.add(Document(kind="resume", title="r", raw_text="Python developer"))
+        seed.commit()
+    yield sessions, path
+    engine.dispose()
+
+
+@pytest.fixture
+def deferred_profile(monkeypatch):
+    from app.services import model_router, provider_adapter, quota
+
+    state = SimpleNamespace(started=asyncio.Event(), finish=asyncio.Event(), owner="A")
+
+    async def complete(*args, **kwargs):
+        state.started.set()
+        await state.finish.wait()
+        return "Generated profile"
+
+    monkeypatch.setattr(provider_adapter, "complete", complete)
+    monkeypatch.setattr(
+        provider_adapter, "pop_last_usage", lambda: {"prompt_tokens": 123, "completion_tokens": 7}
+    )
+    monkeypatch.setattr(model_router, "resolve_model", lambda *a, **k: ("m", "test"))
+    monkeypatch.setattr(
+        candidate_profile,
+        "load_preferences",
+        lambda: SimpleNamespace(models_cache=[], provider="offline"),
+    )
+    monkeypatch.setattr(quota, "check_token_quota", lambda db: None)
+    monkeypatch.setattr(quota, "capture_usage_account_id", lambda db: state.owner)
+    return state
+
+
+@pytest.mark.parametrize("force", [False, True])
+async def test_pending_generation_preserves_new_manual_edit(
+    profile_database, deferred_profile, force
+):
+    sessions, _ = profile_database
+    with sessions() as generation, sessions() as edit:
+        if force:
+            candidate_profile.save_user_pack(edit, "Manual profile before refresh")
+        task = asyncio.create_task(candidate_profile.refresh_profile_pack(generation, force=force))
+        await asyncio.wait_for(deferred_profile.started.wait(), 2)
+        candidate_profile.save_user_pack(edit, "Manual profile edited during generation")
+        saved = edit.get(AppMeta, candidate_profile.META_KEY).value
+        deferred_profile.owner = "B"
+        deferred_profile.finish.set()
+        status = await asyncio.wait_for(task, 2)
+
+    with sessions() as check:
+        assert check.get(AppMeta, candidate_profile.META_KEY).value == saved
+        assert status["userEdited"] is True
+        usage = check.query(ApiUsage).one()
+        assert (usage.user_id, usage.tokens_in, usage.tokens_out) == ("A", 123, 7)
+
+
+@pytest.mark.parametrize("change", ["replace", "delete"])
+@pytest.mark.parametrize("existing_pack", [False, True])
+async def test_pending_generation_discards_superseded_sources(
+    profile_database, deferred_profile, change, existing_pack
+):
+    sessions, _ = profile_database
+    previous = '{"hash":"old", "content":"Previous profile"}'
+    with sessions() as generation, sessions() as edit:
+        if existing_pack:
+            edit.add(AppMeta(key=candidate_profile.META_KEY, value=previous))
+            edit.commit()
+        # Keep ORM identities alive as well as the session across the provider await.
+        original_document = generation.query(Document).one()
+        original_cache = generation.get(AppMeta, candidate_profile.META_KEY)
+        task = asyncio.create_task(candidate_profile.refresh_profile_pack(generation))
+        await asyncio.wait_for(deferred_profile.started.wait(), 2)
+        document = edit.query(Document).one()
+        if change == "delete":
+            edit.delete(document)
+        else:
+            document.raw_text = "Changed source: Go developer"
+        edit.commit()
+        deferred_profile.finish.set()
+        status = await asyncio.wait_for(task, 2)
+        assert original_document is not None
+        assert bool(original_cache) == existing_pack
+
+    with sessions() as check:
+        row = check.get(AppMeta, candidate_profile.META_KEY)
+        assert (row.value if row else None) == (previous if existing_pack else None)
+        assert status["exists"] is existing_pack
+        assert status["stale"] is existing_pack
+        assert status["hasResume"] is (change == "replace")
+        usage = check.query(ApiUsage).one()
+        assert (usage.user_id, usage.tokens_in, usage.tokens_out) == ("A", 123, 7)
+
+
+async def test_force_replaces_unchanged_manual_pack_with_original_json_encoding(
+    profile_database, deferred_profile
+):
+    sessions, _ = profile_database
+    with sessions() as generation, sessions() as edit:
+        # A valid cache need not have been written with json.dumps' current settings.
+        edit.add(
+            AppMeta(
+                key=candidate_profile.META_KEY,
+                value=' { "content" : "\\u041fрофиль", "user_edited" : true, "hash" : "old" } ',
+            )
+        )
+        edit.commit()
+        task = asyncio.create_task(candidate_profile.refresh_profile_pack(generation, force=True))
+        await asyncio.wait_for(deferred_profile.started.wait(), 2)
+        deferred_profile.finish.set()
+        status = await asyncio.wait_for(task, 2)
+        assert candidate_profile.get_pack_content(generation) == "Generated profile"
+        assert status["userEdited"] is False
+        assert status["stale"] is False
+        assert generation.query(ApiUsage).count() == 1
+
+
+async def test_manual_resave_in_same_second_cancels_pending_force(
+    profile_database, deferred_profile, monkeypatch
+):
+    sessions, _ = profile_database
+    monkeypatch.setattr(candidate_profile.time, "time", lambda: 1000)
+    with sessions() as generation, sessions() as edit:
+        candidate_profile.save_user_pack(edit, "The same manually chosen profile")
+        task = asyncio.create_task(candidate_profile.refresh_profile_pack(generation, force=True))
+        await asyncio.wait_for(deferred_profile.started.wait(), 2)
+        candidate_profile.save_user_pack(edit, "The same manually chosen profile")
+        deferred_profile.finish.set()
+        status = await asyncio.wait_for(task, 2)
+        assert candidate_profile.get_pack_content(generation) == "The same manually chosen profile"
+        assert status["userEdited"] is True
+        assert generation.query(ApiUsage).count() == 1
+
+
+@pytest.mark.parametrize("existing_pack", [False, True])
+async def test_final_source_validation_and_publish_hold_sqlite_writer_lock(
+    profile_database, deferred_profile, monkeypatch, existing_pack
+):
+    sessions, path = profile_database
+    source_texts = candidate_profile._source_texts
+    checked = False
+    saves = []
+    write_attempted = Event()
+
+    with sessions() as seed:
+        if existing_pack:
+            seed.add(
+                AppMeta(
+                    key=candidate_profile.META_KEY,
+                    value='{"content":"Previous profile", "hash":"old"}',
+                )
+            )
+            seed.commit()
+
+        @event.listens_for(seed.get_bind(), "before_cursor_execute")
+        def manual_write_started(conn, cursor, statement, parameters, context, executemany):
+            if statement.startswith(("INSERT INTO app_meta", "UPDATE app_meta")) and any(
+                "Threadpool edit" in str(value) for value in parameters
+            ):
+                write_attempted.set()
+
+    def manual_save():
+        with sessions() as edit:
+            candidate_profile.save_user_pack(edit, "Threadpool edit during final validation")
+
+    with ThreadPoolExecutor(max_workers=1) as workers:
+
+        def checked_source_texts(db):
+            nonlocal checked
+            sources = source_texts(db)
+            if deferred_profile.finish.is_set() and not checked:
+                checked = True
+                # A second connection must be unable to acquire the writer slot at
+                # this validation boundary; no-await or expire_all alone cannot do it.
+                with sqlite3.connect(path, timeout=0) as contender:
+                    with pytest.raises(sqlite3.OperationalError, match="locked"):
+                        contender.execute("BEGIN IMMEDIATE")
+                saves.append(workers.submit(manual_save))
+                assert write_attempted.wait(timeout=2), "Manual save did not reach its write"
+            return sources
+
+        monkeypatch.setattr(candidate_profile, "_source_texts", checked_source_texts)
+        with sessions() as generation:
+            task = asyncio.create_task(candidate_profile.refresh_profile_pack(generation))
+            await asyncio.wait_for(deferred_profile.started.wait(), 2)
+            deferred_profile.finish.set()
+            await asyncio.wait_for(task, 2)
+        assert checked
+        saves[0].result(timeout=5)
+
+    with sessions() as check:
+        assert (
+            candidate_profile.get_pack_content(check) == "Threadpool edit during final validation"
+        )
+        assert candidate_profile.pack_status(check)["userEdited"] is True
+        assert check.query(ApiUsage).count() == 1
 
 
 def test_get_profile_block_without_cache_returns_fallback(db_session):

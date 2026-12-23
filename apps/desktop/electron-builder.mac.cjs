@@ -8,8 +8,18 @@ if (!googleOAuthMetadata.googleOAuthClientId || !googleOAuthMetadata.googleOAuth
 
 module.exports = {
   ...packageJson.build,
+  afterPack: 'build/signMacPreview.cjs',
+  mac: {
+    ...packageJson.build.mac,
+    identity: process.env.CSC_LINK ? undefined : null,
+    hardenedRuntime: true,
+    entitlements: 'build/entitlements.mac.plist',
+    entitlementsInherit: 'build/entitlements.mac.plist',
+    notarize: false,
+  },
   extraMetadata: {
     ...(packageJson.build.extraMetadata ?? {}),
+    buildChannel: 'stable',
     accountApiUrl: process.env.SKILLCUE_ACCOUNT_API_URL?.trim() || 'https://skill-cue.ru/account',
     ...googleOAuthMetadata,
   },

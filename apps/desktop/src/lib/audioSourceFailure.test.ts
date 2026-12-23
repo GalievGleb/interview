@@ -2,13 +2,16 @@ import { describe, expect, it } from 'vitest';
 import { audioSourceFailureMessage } from './audioSourceFailure';
 
 describe('audio source failure presentation', () => {
-  it('keeps a microphone-backed call usable when optional system capture fails', () => {
-    expect(audioSourceFailureMessage(
+  it('explains partial system capture failure while microphone recording continues', () => {
+    const message = audioSourceFailureMessage(
       'system',
       ['mic'],
       'Системный звук',
       'Error starting capture',
-    )).toBe('');
+    );
+    expect(message).toContain('Системный звук');
+    expect(message).toContain('Микрофон продолжает');
+    expect(message).toContain('Не удалось начать захват');
   });
 
   it('keeps a fatal message when no other source remains', () => {

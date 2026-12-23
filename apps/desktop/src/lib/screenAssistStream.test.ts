@@ -1,5 +1,54 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { api } from './api';
+import type { BrowserTaskDocument } from '../../electron/browserTaskDocument';
+
+const fullBrowserDocument: BrowserTaskDocument = {
+  version: 1, captureId: 'capture-1', tabId: 8, documentId: 'task-1',
+  url: 'https://www.codewars.com/kata/task-1/train/python', title: 'Odd integer',
+  revision: 'rev-1', capturedAtMs: 1000, completeness: 'complete', issues: [],
+  documents: [
+    { id: 'statement', role: 'statement', label: 'Instructions', language: 'text',
+      text: 'Implement find_it. FINAL_CONDITION_AFTER_10000' },
+    { id: 'solution', role: 'solution', label: 'Solution', language: 'ace/mode/python',
+      text: 'def find_it(values):\n    return value' },
+    { id: 'tests', role: 'tests', label: 'Sample Tests', language: 'python',
+      text: 'from solution import find_it\n# LAST_SAMPLE_33' },
+  ],
+};
+
+describe('current details transport', () => {
+  beforeEach(() => {
+    vi.stubGlobal('window', { electronAPI: { getApiToken: async () => '' } });
+    vi.stubGlobal('localStorage', { getItem: () => null });
+  });
+  afterEach(() => vi.unstubAllGlobals());
+  it.each([false, true])('sends same-frame details with structured=%s', async (structuredScreen) => {
+    const bodies: Record<string, unknown>[] = [];
+    vi.stubGlobal('fetch', async (_url: unknown, init: RequestInit) => {
+      bodies.push(JSON.parse(init.body as string));
+      return streamResponse(['data: {"type":"error","message":"stop"}\n\n']);
+    });
+    api.streamScreenAssist('overview', 'Q', { onChunk: () => {}, onDone: () => {}, onError: () => {} }, {
+      structuredScreen, currentDetailImages: ['tileA'],
+    });
+    await vi.waitFor(() => expect(bodies).toHaveLength(1));
+    expect(bodies[0].current_detail_images).toEqual(['tileA']);
+  });
+  it('sends the full document only on the structured screen request', async () => {
+    const bodies: Record<string, unknown>[] = [];
+    vi.stubGlobal('fetch', async (_url: unknown, init: RequestInit) => {
+      bodies.push(JSON.parse(init.body as string));
+      return streamResponse(['data: {"type":"error","message":"stop"}\n\n']);
+    });
+    const handlers = { onChunk: () => {}, onDone: () => {}, onError: () => {} };
+    api.streamScreenAssist('overview', 'Q', handlers, {
+      structuredScreen: true, browserTaskDocument: fullBrowserDocument,
+    });
+    await vi.waitFor(() => expect(bodies).toHaveLength(1));
+    expect(bodies[0].browser_task_document).toEqual(fullBrowserDocument);
+    expect(JSON.stringify(bodies[0].context ?? '')).not.toContain('LAST_SAMPLE_33');
+  });
+});
 
 function validTaskState(now = Date.now()): string {
   return JSON.stringify({
@@ -31,10 +80,17 @@ function streamResponse(events: string[]): Response {
 function deferredStreamResponse(): { response: Response; emit: (event: string) => void } {
   const encoder = new TextEncoder();
   let streamController!: ReadableStreamDefaultController<Uint8Array>;
+  let cancelled = false;
   const response = new Response(new ReadableStream({
     start(controller) { streamController = controller; },
+    cancel() { cancelled = true; },
   }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
-  return { response, emit: (event) => streamController.enqueue(encoder.encode(event)) };
+  return {
+    response,
+    emit: (event) => {
+      if (!cancelled) streamController.enqueue(encoder.encode(event));
+    },
+  };
 }
 
 describe('screen-assist SSE settlement', () => {
@@ -328,7 +384,7 @@ describe('screen-assist SSE settlement', () => {
 
     api.streamScreenAssist('data:image/jpeg;base64,current', 'Q', {
       onChunk: chunk, onDone: done, onError: error,
-    }, { structuredScreen: true, previousImages: ['data:image/jpeg;base64,prior'] });
+    }, { structuredScreen: true, previousImages: ['data:image/jpeg;base64,prior'], currentDetailImages: ['tileA'] });
 
     await vi.waitFor(() => expect(done).toHaveBeenCalledTimes(1));
     expect(fetchMock).toHaveBeenCalledTimes(2);
@@ -338,6 +394,7 @@ describe('screen-assist SSE settlement', () => {
     expect(requestBodies[1]).not.toHaveProperty('taskState');
     expect(requestBodies[1]).toMatchObject({
       previous_images: ['data:image/jpeg;base64,prior'],
+      current_detail_images: ['tileA'],
     });
     expect(chunk).toHaveBeenCalledWith('legacy answer');
     expect(done).toHaveBeenCalledWith(expect.objectContaining({

@@ -130,8 +130,13 @@ export default function DocumentsPage() {
   const [savedKind, setSavedKind] = useState('');
   const [composerOpen, setComposerOpen] = useState(returnToPreparation);
   const [documentToDelete, setDocumentToDelete] = useState<DocumentItem | null>(null);
+  const [deleteError, setDeleteError] = useState('');
+  const [deletingDocument, setDeletingDocument] = useState(false);
   const [growthProfile, setGrowthProfile] = useState(readGrowthProfile);
   const uploadInFlightRef = useRef(false);
+  const deleteInFlightRef = useRef(false);
+  const readGenerationRef = useRef(0);
+  const mountedRef = useRef(true);
   const fileRef = useRef<HTMLInputElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const experienceVoice = useVoiceAnswer((transcript) => {
@@ -149,20 +154,31 @@ export default function DocumentsPage() {
     if (kind !== 'legend' && experienceVoiceRecording) stopExperienceVoice();
   }, [experienceVoiceRecording, kind, stopExperienceVoice]);
 
-  const load = async () => {
+  const load = async (clearErrorOnSuccess = true) => {
+    const generation = ++readGenerationRef.current;
     try {
       const res = await api.listDocuments();
-      setDocs(res.documents);
+      if (mountedRef.current && generation === readGenerationRef.current) {
+        setDocs(res.documents);
+        if (clearErrorOnSuccess) setError('');
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : t('docs.loadError'));
+      if (mountedRef.current && generation === readGenerationRef.current) {
+        if (clearErrorOnSuccess) setError(err instanceof Error ? err.message : t('docs.loadError'));
+      }
     }
   };
 
   useEffect(() => {
+    mountedRef.current = true;
     void load();
     void window.electronAPI?.hhAssistant?.getResumes()
       .then((resumes) => setHhResumeCount(resumes.length))
       .catch(() => setHhResumeCount(0));
+    return () => {
+      mountedRef.current = false;
+      readGenerationRef.current += 1;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -183,6 +199,7 @@ export default function DocumentsPage() {
       return;
     }
     uploadInFlightRef.current = true;
+    readGenerationRef.current += 1;
     setBusyKind('text');
     setError('');
     setTextError('');
@@ -195,6 +212,7 @@ export default function DocumentsPage() {
       window.dispatchEvent(new Event('skillcue:candidate-sources-updated'));
     } catch (err) {
       setError(err instanceof Error ? err.message : t('docs.addTextError'));
+      await load(false);
     } finally {
       uploadInFlightRef.current = false;
       setBusyKind(null);
@@ -206,6 +224,7 @@ export default function DocumentsPage() {
     const file = e.target.files?.[0];
     if (!file) return;
     uploadInFlightRef.current = true;
+    readGenerationRef.current += 1;
     setBusyKind('file');
     setError('');
     try {
@@ -215,6 +234,7 @@ export default function DocumentsPage() {
       window.dispatchEvent(new Event('skillcue:candidate-sources-updated'));
     } catch (err) {
       setError(err instanceof Error ? err.message : t('docs.uploadError'));
+      await load(false);
     } finally {
       uploadInFlightRef.current = false;
       setBusyKind(null);
@@ -223,9 +243,27 @@ export default function DocumentsPage() {
   };
 
   const remove = async (id: string) => {
-    await api.deleteDocument(id);
-    await load();
-    setDocumentToDelete(null);
+    if (deleteInFlightRef.current) return;
+    deleteInFlightRef.current = true;
+    readGenerationRef.current += 1;
+    setDeletingDocument(true);
+    setDeleteError('');
+    try {
+      await api.deleteDocument(id);
+      if (!mountedRef.current) return;
+      setDocs((current) => current.filter((document) => document.id !== id));
+      await load();
+      if (mountedRef.current) {
+        setDocumentToDelete((current) => current?.id === id ? null : current);
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setDeleteError(err instanceof Error ? err.message : 'Не удалось удалить материал.');
+      }
+    } finally {
+      deleteInFlightRef.current = false;
+      if (mountedRef.current) setDeletingDocument(false);
+    }
   };
 
   const counts = useMemo(() => {
@@ -483,7 +521,7 @@ export default function DocumentsPage() {
                   </div>
                   <button
                     type="button"
-                    onClick={() => setDocumentToDelete(doc)}
+                    onClick={() => { setDeleteError(''); setDocumentToDelete(doc); }}
                     className="prep-btn prep-btn-ghost prep-btn-sm shrink-0"
                   >
                     {t('common.delete')}
@@ -496,17 +534,20 @@ export default function DocumentsPage() {
       </div>
       <Modal
         open={Boolean(documentToDelete)}
-        onClose={() => setDocumentToDelete(null)}
+        onClose={() => { if (!deleteInFlightRef.current) setDocumentToDelete(null); }}
         title="Удалить материал?"
         subtitle={documentToDelete?.title}
         footer={(
           <>
-            <button type="button" className="btn-secondary" onClick={() => setDocumentToDelete(null)}>Отмена</button>
-            <button type="button" className="btn-danger" onClick={() => documentToDelete && void remove(documentToDelete.id)}>Удалить</button>
+            <button type="button" className="btn-secondary" disabled={deletingDocument} onClick={() => setDocumentToDelete(null)}>Отмена</button>
+            <button type="button" className="btn-danger" disabled={deletingDocument} onClick={() => documentToDelete && void remove(documentToDelete.id)}>
+              {deletingDocument ? 'Удаляем…' : 'Удалить'}
+            </button>
           </>
         )}
       >
         <p className="text-sm text-ink-muted">Материал перестанет использоваться в ответах и подготовке.</p>
+        {deleteError && <p className="prep-inline-error mt-3" role="alert">{deleteError}</p>}
       </Modal>
     </div>
   );

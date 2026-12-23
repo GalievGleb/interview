@@ -169,6 +169,47 @@ async function assertForbiddenBeforeFetch(
   assert.equal(calls.length, 0);
 }
 
+for (const model of ['deepseek/deepseek-v4.1-flash', 'openai/gpt-5.6-sol']) {
+  test(`structured observation forwards the recovery budget for ${model}`, async () => {
+    await withEnvironment(DIRECT_ENVIRONMENT, async () => {
+      await captureFetches(async (calls) => {
+        const service = new GatewayService(fakeRedis());
+        const body = observationBody({ model, max_tokens: 4096 });
+        const response = await callStructured(service, 'max', body, structuredHeaders('observation'));
+        assert.equal(response.status, 200);
+        assert.equal(calls.length, 1);
+        const sent = JSON.parse(String(calls.at(-1)!.init?.body));
+        assert.equal(model.startsWith('openai/') ? sent.max_completion_tokens : sent.max_tokens, 4096);
+        assert.equal(calls[0]?.input, model.startsWith('openai/')
+          ? 'https://api.openai.com/v1/chat/completions'
+          : 'https://openrouter.ai/api/v1/chat/completions');
+      });
+    });
+  });
+
+  test(`expanded observation retains plan, model and limit checks for ${model}`, async () => {
+    await withEnvironment(DIRECT_ENVIRONMENT, async () => {
+      await captureFetches(async (calls) => {
+        const service = new GatewayService(fakeRedis());
+        for (const plan of ['free', undefined]) {
+          await assertForbiddenBeforeFetch(() => callStructured(service, plan,
+            observationBody({ model, max_tokens: 4096 }), structuredHeaders('observation')), calls);
+        }
+        for (const max_tokens of [4097, 0, -1, undefined, 1.5, '4096']) {
+          await assertForbiddenBeforeFetch(() => callStructured(service, 'max',
+            observationBody({ model, max_tokens }), structuredHeaders('observation')), calls);
+        }
+      });
+    });
+    await withEnvironment({ ...DIRECT_ENVIRONMENT, GATEWAY_BLOCKED_MODELS: model }, async () => {
+      await captureFetches(async (calls) => {
+        await assertForbiddenBeforeFetch(() => callStructured(new GatewayService(fakeRedis()), 'max',
+          observationBody({ model, max_tokens: 4096 }), structuredHeaders('observation')), calls);
+      });
+    });
+  });
+}
+
 test('authorized structured observation uses the official direct OpenAI route', async () => {
   await withEnvironment(DIRECT_ENVIRONMENT, async () => {
     await captureFetches(async (calls) => {
@@ -370,6 +411,49 @@ test('authorized structured answer and repair accept only the safe schema allowl
   });
 });
 
+test('Python module schema is forwarded only for authorized structured answers and repairs', async () => {
+  await withEnvironment(DIRECT_ENVIRONMENT, async () => {
+    await captureFetches(async (calls) => {
+      const service = new GatewayService(fakeRedis());
+      const moduleFormat = {
+        type: 'json_schema',
+        json_schema: {
+          name: 'screen_python_module',
+          strict: true,
+          schema: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['explanation', 'code'],
+            properties: {
+              explanation: { type: 'string', maxLength: 1200 },
+              code: { type: 'string', maxLength: 32000 },
+            },
+          },
+        },
+      };
+      for (const phase of ['answer', 'repair'] as const) {
+        const body = answerBody({ response_format: moduleFormat });
+        const response = await callStructured(service, 'max', body, structuredHeaders(phase));
+        assert.equal(response.status, 200);
+        assert.deepEqual(JSON.parse(String(calls.at(-1)?.init?.body)).response_format, moduleFormat);
+      }
+      assert.equal(calls.length, 2);
+      calls.length = 0;
+
+      const forbidden = [
+        () => callStructured(service, 'max', observationBody({ response_format: moduleFormat }), structuredHeaders('observation')),
+        () => callStructured(service, 'max', answerBody({ response_format: { ...moduleFormat, json_schema: { ...moduleFormat.json_schema, name: 'unknown_module' } } }), structuredHeaders('answer')),
+        () => callStructured(service, 'basic', answerBody({ response_format: moduleFormat }), structuredHeaders('answer')),
+        () => callStructured(service, 'max', answerBody({ response_format: moduleFormat, model: 'unknown/model' }), structuredHeaders('answer')),
+        () => callStructured(service, 'max', answerBody({ response_format: moduleFormat, max_tokens: 4_201 }), structuredHeaders('answer')),
+        () => callStructured(service, 'max', answerBody({ response_format: moduleFormat, messages: observationBody().messages }), structuredHeaders('answer')),
+      ];
+      for (const run of forbidden) await assertForbiddenBeforeFetch(run, calls);
+      assert.equal(calls.length, 0);
+    });
+  });
+});
+
 test('unknown or malformed structured-screen headers fail closed before fetch', async () => {
   await withEnvironment(DIRECT_ENVIRONMENT, async () => {
     await captureFetches(async (calls) => {
@@ -467,7 +551,7 @@ test('structured observation rejects every unbounded or ambiguous request shape'
         observationBody({ stream: true }),
         observationBody({ stream: 'false' }),
         observationBody({ max_tokens: undefined }),
-        observationBody({ max_tokens: 1_801 }),
+        observationBody({ max_tokens: 4_097 }),
         observationBody({ max_tokens: 1_000.5 }),
         observationBody({ max_tokens: '1800' }),
         observationBody({ messages: [{ role: 'user', content: 'No image.' }] }),
@@ -800,6 +884,7 @@ test('gateway controller forwards only the structured workload and phase headers
   };
   const controller = new GatewayController(
     gateway as never,
+    {} as never,
     {} as never,
     {} as never,
     {} as never,

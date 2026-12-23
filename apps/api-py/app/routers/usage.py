@@ -1,4 +1,5 @@
 from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends
 from sqlalchemy import func
@@ -6,14 +7,21 @@ from sqlalchemy.orm import Session
 
 from app.db.models import (
     Answer,
+    AnswerFeedback,
+    AnswerLatency,
     ApiUsage,
+    AppMeta,
     DocChunk,
     Document,
     InterviewSession,
+    MockSession,
     SessionAssessment,
+    SessionDiagnostic,
     Transcript,
+    User,
 )
 from app.db.session import get_db
+from app.services import candidate_profile, rag_service
 from app.services.session_mutation_lock import session_mutation_locks
 
 router = APIRouter(tags=["usage"])
@@ -55,18 +63,40 @@ def usage(db: Session = Depends(get_db)) -> dict:
 
 @router.delete("/data")
 def delete_all_data(db: Session = Depends(get_db)) -> dict:
-    """Privacy: полное удаление пользовательских данных."""
+    """Delete local personal content without erasing identity or usage accounting."""
     session_ids = [row[0] for row in db.query(InterviewSession.id).all()]
     with session_mutation_locks(session_ids):
-        for model in (
-            SessionAssessment,
-            Answer,
-            Transcript,
-            DocChunk,
-            Document,
-            InterviewSession,
-            ApiUsage,
-        ):
-            db.query(model).delete()
-        db.commit()
+        try:
+            rag_service.begin_document_write(db)
+            for model in (
+                SessionAssessment,
+                SessionDiagnostic,
+                Answer,
+                Transcript,
+                MockSession,
+                AnswerFeedback,
+                AnswerLatency,
+                DocChunk,
+                Document,
+                InterviewSession,
+            ):
+                db.query(model).delete(synchronize_session=False)
+            db.query(User).update({User.display_name: None}, synchronize_session=False)
+            db.query(AppMeta).filter(AppMeta.key == candidate_profile.META_KEY).delete(
+                synchronize_session=False
+            )
+            revision = db.get(AppMeta, candidate_profile.CONTENT_DELETION_REVISION_KEY)
+            if revision is None:
+                db.add(
+                    AppMeta(
+                        key=candidate_profile.CONTENT_DELETION_REVISION_KEY,
+                        value=uuid4().hex,
+                    )
+                )
+            else:
+                revision.value = uuid4().hex
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
     return {"deleted": True}

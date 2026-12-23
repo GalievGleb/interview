@@ -12,6 +12,7 @@
  */
 
 export interface DebugEvent {
+  contentSensitive?: boolean;
   /** Milliseconds since the session started (Start pressed). */
   tMs: number;
   type:
@@ -149,8 +150,11 @@ function sanitizeDebugEvent(value: unknown): DebugEvent | null {
   };
   if (source.source === 'mic' || source.source === 'system') event.source = source.source;
   if (source.speaker === 'me' || source.speaker === 'other') event.speaker = source.speaker;
-  event.text = safeString(source.text, MAX_EVENT_TEXT_CHARS);
-  event.reason = safeString(source.reason, MAX_EVENT_TEXT_CHARS);
+  if (source.contentSensitive === true) event.contentSensitive = true;
+  else {
+    event.text = safeString(source.text, MAX_EVENT_TEXT_CHARS);
+    event.reason = safeString(source.reason, MAX_EVENT_TEXT_CHARS);
+  }
   event.meta = sanitizeEventMeta(source.meta);
   return event;
 }
@@ -258,11 +262,14 @@ function sanitizeExchange(value: unknown): Record<string, unknown> {
   const source = record(value);
   const result: Record<string, unknown> = {};
   put(result, 'id', safeString(source.id, 300));
-  put(result, 'question', safeString(source.question, 2_000));
-  put(result, 'spoken', safeString(source.spoken, 8_000));
+  if (source.contentSensitive === true) result.contentSensitive = true;
+  else {
+    put(result, 'question', safeString(source.question, 2_000));
+    put(result, 'spoken', safeString(source.spoken, 8_000));
+    put(result, 'pipeline', sanitizePipeline(source.pipeline));
+  }
   put(result, 'ts', finite(source.ts));
   if (source.source === 'live' || source.source === 'manual') result.source = source.source;
-  put(result, 'pipeline', sanitizePipeline(source.pipeline));
   put(result, 'latency', sanitizeLatency(source.latency));
   put(result, 'stt', sanitizeStt(source.stt));
   return result;

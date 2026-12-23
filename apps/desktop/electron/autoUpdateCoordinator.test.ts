@@ -138,6 +138,80 @@ describe('auto update coordinator', () => {
     expect(installSilently).toHaveBeenCalledOnce();
   });
 
+  it('does not let an obsolete scheduled callback install a newer download without a new request', () => {
+    const scheduled: Array<() => void> = [];
+    const installSilently = vi.fn();
+    const coordinator = createAutoUpdateCoordinator({
+      checkForUpdates: vi.fn(async () => undefined),
+      installSilently,
+      publish: vi.fn(),
+      schedule: (fn) => scheduled.push(fn),
+    });
+
+    coordinator.markDownloaded('0.0.16');
+    coordinator.requestInstall();
+    const obsoleteInstall = scheduled.shift();
+
+    coordinator.markNoUpdate();
+    coordinator.markDownloaded('0.0.17');
+    obsoleteInstall?.();
+
+    expect(installSilently).not.toHaveBeenCalled();
+  });
+
+  it('does not let an obsolete callback clear a newer cycle scheduled install', () => {
+    const scheduled: Array<() => void> = [];
+    const installSilently = vi.fn();
+    const coordinator = createAutoUpdateCoordinator({
+      checkForUpdates: vi.fn(async () => undefined),
+      installSilently,
+      publish: vi.fn(),
+      schedule: (fn) => scheduled.push(fn),
+    });
+
+    coordinator.markDownloaded('0.0.16');
+    coordinator.requestInstall();
+    const obsoleteInstall = scheduled.shift();
+
+    coordinator.markNoUpdate();
+    coordinator.markDownloaded('0.0.17');
+    coordinator.requestInstall();
+    coordinator.setLive(true);
+    obsoleteInstall?.();
+    coordinator.setLive(false);
+
+    expect(scheduled).toHaveLength(1);
+    scheduled.shift()?.();
+    expect(installSilently).toHaveBeenCalledOnce();
+  });
+
+  it('installs once after current explicit request when live deferral outlives an old callback', () => {
+    const scheduled: Array<() => void> = [];
+    const installSilently = vi.fn();
+    const coordinator = createAutoUpdateCoordinator({
+      checkForUpdates: vi.fn(async () => undefined),
+      installSilently,
+      publish: vi.fn(),
+      schedule: (fn) => scheduled.push(fn),
+    });
+
+    coordinator.markDownloaded('0.0.16');
+    coordinator.requestInstall();
+    const obsoleteInstall = scheduled.shift();
+
+    coordinator.markNoUpdate();
+    coordinator.markDownloaded('0.0.17');
+    coordinator.setLive(true);
+    coordinator.requestInstall();
+    obsoleteInstall?.();
+
+    coordinator.setLive(false);
+    expect(scheduled).toHaveLength(1);
+    scheduled.shift()?.();
+    coordinator.setLive(false);
+    expect(installSilently).toHaveBeenCalledOnce();
+  });
+
   it('routes a legacy install request through the same live gate', () => {
     const installSilently = vi.fn();
     const coordinator = createAutoUpdateCoordinator({

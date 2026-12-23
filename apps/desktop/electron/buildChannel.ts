@@ -1,5 +1,9 @@
 export type BuildChannel = 'stable' | 'dev' | 'alpha';
 
+export function requiresStableAccount(channel: BuildChannel, accountApiUrl: string | null): boolean {
+  return channel === 'stable' && Boolean(accountApiUrl?.trim());
+}
+
 export interface AppIdentity {
   channel: BuildChannel;
   displayName: string;

@@ -1,6 +1,6 @@
 {
   "name": "@interview/desktop",
-  "version": "0.1.16",
+  "version": "0.1.19",
   "private": true,
   "main": "dist-electron/main.js",
   "scripts": {
@@ -11,7 +11,7 @@
     "build:dev": "vite build --mode devbuild && tsc -p tsconfig.electron.json",
     "build:alpha": "vite build --mode alphabuild && tsc -p tsconfig.electron.json",
     "dist": "pnpm dist:full",
-    "dist:app": "pnpm build && electron-builder",
+    "dist:app": "pnpm build && electron-builder --config electron-builder.stable.cjs --win nsis --publish never",
     "dist:mac": "pnpm build:backend && pnpm build && electron-builder --config electron-builder.mac.cjs --mac dmg --publish never",
     "dist:mac:preview": "pnpm build:backend && pnpm build && electron-builder --config electron-builder.mac.preview.cjs --mac dmg --publish never",
     "dist:dev:app": "pnpm build:dev && electron-builder --config electron-builder.dev.cjs --win nsis --publish never",
@@ -28,7 +28,7 @@
     "verify:dev:interviews": "python ../../tools/real_interview_acceptance.py --manifest ../../output/interview-replay/acceptance-cases.json --report ../../output/interview-replay/acceptance-report.json",
     "release:dev:verified": "powershell -NoProfile -ExecutionPolicy Bypass -File ../../tools/install_and_verify_dev.ps1",
     "release:alpha:verified": "powershell -NoProfile -ExecutionPolicy Bypass -File ../../tools/install_and_verify_alpha.ps1",
-    "dist:full": "pnpm build:backend && pnpm build && electron-builder --publish never",
+    "dist:full": "pnpm build:backend && pnpm dist:app",
     "preview": "vite preview",
     "test": "vitest run",
     "test:watch": "vitest",
@@ -105,6 +105,8 @@
       "artifactName": "SkillCue-macOS-${arch}.${ext}",
       "minimumSystemVersion": "13.0",
       "hardenedRuntime": true,
+      "entitlements": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.mac.plist",
       "extendInfo": {
         "NSMicrophoneUsageDescription": "SkillCue uses the microphone only when you start voice practice or a live interview session.",
         "NSAudioCaptureUsageDescription": "SkillCue captures system audio only while you run the live interview overlay."

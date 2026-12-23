@@ -1295,7 +1295,8 @@ def test_interview_fast_core_resolves_known_report_asr_alias_before_prompt(clien
 
     assert response.status_code == 200, response.text
     user_prompt = captured["messages"][-1]["content"]
-    assert "QUESTION: Какие типы данных в Python ты знаешь?" in user_prompt
+    assert "QUESTION: Каки ти подадна в Питоните знаеш." in user_prompt
+    assert "ASR TOPIC AID (auxiliary; topic recovery only):\nКакие типы данных в Python ты знаешь?" in user_prompt
     done = next(
         json.loads(line[6:])
         for line in response.text.splitlines()

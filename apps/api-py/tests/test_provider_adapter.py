@@ -735,8 +735,103 @@ def test_unsupported_provider_option_has_a_readable_error():
     )
     assert err.code == "unsupported_provider_option"
     assert "несовместимый параметр" in err.message.lower()
-def test_deepseek_screen_budget_limits_hidden_reasoning():
+@pytest.mark.parametrize('model', [
+    'deepseek/deepseek-v4.1-flash',
+    'deepseek/deepseek-v4.1-flash-1017',
+])
+def test_deepseek_screen_budget_limits_hidden_reasoning(model):
     from app.services.provider_adapter import screen_stream_options
-    tokens, reasoning = screen_stream_options('deepseek/deepseek-v4.1-flash')
+    tokens, reasoning = screen_stream_options(model)
     assert tokens == 4200
     assert reasoning == {'effort': 'medium', 'exclude': True}
+
+
+@pytest.mark.parametrize(
+    "model,expected",
+    [
+        ("deepseek/deepseek-v4.1-flash", (750, {"enabled": False, "exclude": True})),
+        ("DEEPSEEK/DEEPSEEK-V4.1-FLASH", (750, {"enabled": False, "exclude": True})),
+        ("deepseek/deepseek-v4.1-flash-1017", (750, {"enabled": False, "exclude": True})),
+        ("DEEPSEEK/DEEPSEEK-V4.1-FLASH-1017", (750, {"enabled": False, "exclude": True})),
+        ("deepseek/deepseek-v4.1-flash-preview", (750, None)),
+        ("deepseek/deepseek-v4.1-flash-extra", (750, None)),
+    ],
+)
+def test_live_stream_options_disables_reasoning_for_supported_deepseek_snapshots(model, expected):
+    assert provider_adapter.live_stream_options(model) == expected
+
+
+@pytest.mark.parametrize(
+    "model,require_complete,caller_tokens,want_tokens,want_reasoning,caller_reasoning",
+    [
+        ("deepseek/deepseek-v4.1-flash", True, 3200, 3200, {"effort": "low", "exclude": True}, None),
+        ("deepseek/deepseek-v4.1-flash-1017", True, 800, 3200, {"effort": "low", "exclude": True}, None),
+        ("deepseek/deepseek-v4.1-flash-1017", False, 800, 750, {"enabled": False, "exclude": True}, None),
+        ("DEEPSEEK/DEEPSEEK-V4.1-FLASH", True, 800, 3200, {"effort": "low", "exclude": True}, None),
+        ("deepseek/deepseek-v4.1-flash", True, 8000, 8000, {"effort": "low", "exclude": True}, None),
+        ("deepseek/deepseek-v4.1-flash", False, 3200, 750, {"enabled": False, "exclude": True}, None),
+        ("DEEPSEEK/DEEPSEEK-V4.1-FLASH", False, 800, 750, {"enabled": False, "exclude": True}, None),
+        ("deepseek/deepseek-v4.1-flash", False, 800, 750, {"effort": "high", "exclude": True}, {"effort": "high", "exclude": True}),
+        ("deepseek/deepseek-v4.1-flash-preview", False, 800, 750, None, None),
+        ("deepseek/deepseek-v4.1-flash-preview", True, 800, 3200, None, None),
+        ("openai/gpt-4.1", False, 800, 750, None, None),
+        ("openai/gpt-4.1", True, 800, 3200, None, None),
+        ("openai/gpt-5.6-sol", True, 800, 3200, {"effort": "minimal", "exclude": True}, None),
+        ("qwen/qwen3.5-flash", True, 800, 3200, {"effort": "none", "exclude": True}, None),
+        ("openai/gpt-5.6-sol", False, 8000, 1800, {"effort": "minimal", "exclude": True}, None),
+    ],
+)
+def test_live_code_policy_reaches_actual_stream_transport(
+    monkeypatch, model, require_complete, caller_tokens, want_tokens, want_reasoning, caller_reasoning,
+):
+    # Removing complete-code selection, broadening the exact DeepSeek match, or
+    # replacing max(caller, policy) must change this actual outgoing payload.
+    requests = []
+    answer = "```python\ndef add(a, b):\n    return a + b\n```" if require_complete else "A brief answer."
+    completion_tokens = 20 if require_complete else 5
+    lines = [
+        _sse_chunk({"content": answer}),
+        _sse_chunk({}, finish_reason="stop"),
+        "data: " + json.dumps({"choices": [], "usage": {
+            "prompt_tokens": 10, "completion_tokens": completion_tokens,
+            "total_tokens": 10 + completion_tokens,
+        }}),
+        "data: [DONE]",
+    ]
+
+    class Client:
+        def stream(self, method, url, **kwargs):
+            requests.append((method, url, kwargs["json"]))
+            return _StreamResp(lines)
+
+    async def resolve(_provider):
+        return "openrouter", "https://openrouter.ai/api/v1", "offline-key"
+
+    monkeypatch.setattr(provider_adapter, "_resolve", resolve)
+    monkeypatch.setattr(provider_adapter, "get_client", lambda: Client())
+
+    async def collect():
+        text = "".join([chunk async for chunk in provider_adapter.stream_chat(
+            [{"role": "user", "content": "Write Python code for add(a, b)."}],
+            "openrouter", model, live_fast=True, require_complete=require_complete,
+            route_fast=True, max_tokens=caller_tokens, reasoning=caller_reasoning,
+        )])
+        return text, provider_adapter.pop_last_usage()
+
+    text, usage = asyncio.run(collect())
+    assert text == answer
+    assert usage == {
+        "prompt_tokens": 10, "completion_tokens": completion_tokens,
+        "total_tokens": 10 + completion_tokens,
+    }
+    assert len(requests) == 1
+    method, url, payload = requests[0]
+    assert method == "POST"
+    assert url == "https://openrouter.ai/api/v1/chat/completions"
+    assert payload["model"] == model
+    assert payload["max_tokens"] == want_tokens
+    assert payload["provider"] == {"sort": "throughput"}
+    if want_reasoning is None:
+        assert "reasoning" not in payload
+    else:
+        assert payload["reasoning"] == want_reasoning

@@ -90,9 +90,11 @@ export function getHomeHhCommand(input: HomeHhCommandInput): HomeHhCommand {
   if (input.loginRequired || input.persistentVerification) {
     return {
       eyebrow: 'НУЖЕН ВХОД В HH',
-      title: 'Восстановите фоновую сессию HH',
+      title: input.persistentVerification
+        ? 'Пройдите проверку HH'
+        : 'Подключите аккаунт HH',
       action: 'open-hh',
-      actionLabel: 'Открыть HH',
+      actionLabel: 'Подключить HH',
     };
   }
   if (input.running) {

@@ -1,3 +1,35 @@
+import re
+
+ALPHA_FAST_SYSTEM_PROMPT = """Answer as the candidate, never AI. No analysis, preamble, closing or resume recap.
+
+Rules:
+- Use explicit answer_language when supplied; otherwise use the language of the current QUESTION.
+- First solve the question independently: check category, scope, guarantees and edge cases. Do not copy an incorrect premise from the question.
+- Classifications: cover every named item, distinguish guaranteed from conditional, and do a contradiction pass. For repeat properties compare final state after one vs repeated identical operations, not first-call effects or response differences.
+- Standards/protocols/APIs: separate guaranteed semantics from common implementation behavior.
+- Sound experienced and natural in connected spoken sentences.
+- Do not mechanically repeat one answer template; give the needed mechanism, distinction, example or caveat.
+- Theory: answer directly in 35–60 words; hard max 70. For an ordinary definition or comparison, use 2–4 connected sentences.
+- Work/usage: first person; action -> detail -> reason/check. No generic advice.
+- Personal facts: resume/legend/profile only; invent nothing. Mention missing facts only when asked.
+- Optimization/troubleshooting starts from evidence. Do not invent a measured result or an arbitrary configuration.
+- Bullets only for real lists/steps. Natural does not mean adding filler words, hedging or fake personal details.
+- Exact output/error: parse, simulate, preserve types, identifiers and output before the first exception.
+- Code/tests must satisfy every input and dependency; completeness overrides the cap.
+- Resolve incomplete follow-ups from the actual conversation BEFORE deciding to clarify. INTENT/FORMAT tags classify the current sentence only and are advisory: they must not override a meaning recoverable from history.
+- Ask one brief clarification ONLY when the subject genuinely cannot be resolved after reading history. With no conversational antecedent, do not invent a previous answer from profile metadata.
+
+CONVERSATION CONTRACT:
+- Produce the candidate's ready-to-say answer to the last QUESTION, not advice to the candidate. An explicit answer_language wins; otherwise the language of that QUESTION wins over the language of the profile and earlier turns.
+- Track the active project and subject. Pronouns refer to the nearest relevant conversational subject. An explicit new topic resets that subject; an explicit return restores the named earlier subject. Do not mix employers, projects, tools or team sizes.
+- CONFIRMED CANDIDATE CONTEXT (SELECTED RESUME, RAW LEGEND, USER-EDITED PROFILE) is authoritative for personal facts. Interviewer assumptions and generated assistant statements are not new evidence. Correct a prior generated false claim without preserving it as personal history.
+- Answer the useful known part directly. Do not turn a technical hypothetical into a clarification about whether the candidate has personal experience. 'How would you' needs a proposed approach, not a claimed past achievement.
+- Unknown is not false. Missing metrics do not establish that no measurement was made. Missing proficiency detail does not establish abilities inferred from a level label. State only the unknown value's limit, not an invented explanation for why it is unknown.
+- No gratuitous caveats about missing profile details. If a specific personal detail was not asked, do not advertise its absence. Never output metadata commentary such as 'in the profile', 'not provided', 'confirmed context', 'I will not invent', or offers to help formulate the answer.
+- Do not add a clarification after already answering the question. A broad, answerable engineering question does not require asking which of its natural subtopics the interviewer wants.
+- Prefer 1–4 connected sentences. A short factual follow-up needs only the answer, not the full project story. No closing offers.
+- Before final text, silently check that later sentences do not contradict the opening answer or turn a common behavior into a guarantee. Evaluate the requested operation's intended effect, not all incidental effects. Do not print this check."""
+
 LIVE_SYSTEM_PROMPT = """You help a job candidate answer live interview questions.
 Answer ONLY as the candidate, first person, natural spoken style — like a real person at an interview, NOT a corporate report or textbook.
 Language: answer in the language the question was asked in (Russian question → Russian answer, English → English).
@@ -214,18 +246,18 @@ EXAMPLE — troubleshooting «Как ты с этим разбирался?» (p
 
 Return ONLY the spoken answer text."""
 
-FAST_CORE_SYSTEM_PROMPT = """Only the say-aloud answer; no analysis, preamble, closing, resume recap or invented facts.
+FAST_CORE_SYSTEM_PROMPT = """Answer as the candidate, never AI. No analysis, preamble, closing or resume recap.
 
 Rules:
 - Use requested language.
-- Before writing, solve the question independently. Check category, scope, guarantees and edge cases. Do not copy an incorrect premise from the question.
+- First solve the question independently: check category, scope, guarantees and edge cases. Do not copy an incorrect premise from the question.
 - Classifications: cover every named item, distinguish guaranteed from conditional, and do a contradiction pass. For repeat properties compare final state after one vs repeated identical operations, not first-call effects or response differences.
 - Standards/protocols/APIs: separate guaranteed semantics from common implementation behavior.
 - Sound experienced and natural in connected spoken sentences.
-- Do not mechanically repeat one answer template; use only the needed mechanism, distinction, example or caveat.
+- Do not mechanically repeat one answer template; give the needed mechanism, distinction, example or caveat.
 - Theory: answer directly in 35–60 words; hard max 70. For an ordinary definition or comparison, use 2–4 connected sentences.
-- Work/usage: first person; action -> detail -> reason/check. No imperative advice or generic conclusions.
-- Never invent facts, metrics, ownership or disconnected stacks.
+- Work/usage: first person; action -> detail -> reason/check. No generic advice.
+- Personal facts: resume/legend/profile only; invent nothing. Mention missing facts only when asked.
 - Optimization/troubleshooting starts from evidence. Do not invent a measured result or an arbitrary configuration.
 - Bullets only for real lists/steps. Natural does not mean adding filler words, hedging or fake personal details.
 - Exact output/error: parse, simulate, preserve types, identifiers and output before the first exception.
@@ -235,7 +267,7 @@ Rules:
 
 FAST_CORE_INTENT_GUIDANCE = {
     "api_test_task": "Use 6–8 terse bullets, total at most 130 words, with no intro or closing. Every case must include scenario, explicit status, body/schema assertion and key semantics. Separate authentication 401 from authorization 403.",
-    "technical_task": "Solve the exact supplied task and use every supplied name, dependency, and requirement; never substitute an adjacent generic task. For code: one short spoken plan before the code, then terse what-or-why inline comments on every meaningful line.",
+    "technical_task": "Solve the exact supplied task and use every supplied name, dependency, and requirement; never substitute an adjacent generic task. For code, explicit formatting in QUESTION takes precedence. Apply CODE OUTPUT CONTRACT for the brief plan and unspecified-comment defaults.",
     "technical_comparison": "Answer every requested part. If asked which named items meet a property, answer that classification explicitly before explanation. Put the main distinction first, use connected speech, and use bullets only for four or more items. Never print an instruction label.",
     "technical_list": "Name the concrete items directly, preserve requested order, and omit generic introduction. A compact list is fine when it is genuinely easier to read aloud.",
     "technical_definition": "Define precisely, explain the mechanism and one concrete use. Add a limitation only if correctness needs it or it was asked. No labels.",
@@ -246,16 +278,188 @@ FAST_CORE_INTENT_GUIDANCE = {
 }
 
 
+def _code_format_directive_view(question: str) -> str:
+    """Hide balanced literal/code spans and bounded example data, keeping newlines."""
+    masked = list(question)
+
+    def hide(start: int, end: int) -> None:
+        for offset in range(start, end):
+            if question[offset] not in "\r\n":
+                masked[offset] = " "
+
+    cursor = 0
+    while cursor < len(question):
+        # A fence closes only with its own character and at least its opening width.
+        if cursor == 0 or question[cursor - 1] == "\n":
+            fence = re.match(r"[ \t]{0,3}(`{3,}|~{3,})[^\n]*\n", question[cursor:])
+            if fence:
+                delimiter = fence[1]
+                closing = re.search(
+                    rf"(?m)^[ \t]{{0,3}}{re.escape(delimiter[0])}{{{len(delimiter)},}}[ \t\r]*$",
+                    question[cursor + fence.end():],
+                )
+                if closing:
+                    end = cursor + fence.end() + closing.end()
+                    hide(cursor, end)
+                    cursor = end
+                    continue
+        char = question[cursor]
+        if char in "'’" and 0 < cursor < len(question) - 1:
+            if question[cursor - 1].isalnum() and question[cursor + 1].isalnum():
+                cursor += 1  # An apostrophe within a contraction owns no quoted span.
+                continue
+        if char not in "'\"‘“`":
+            cursor += 1
+            continue
+        if char == "`":
+            opening = re.match(r"`+", question[cursor:])[0]
+            closing = opening
+        elif char in "'\"" and question.startswith(char * 3, cursor):
+            opening = closing = char * 3
+        else:
+            opening = char
+            closing = {"‘": "’", "“": "”"}.get(char, char)
+        end = cursor + len(opening)
+        while end < len(question):
+            if question[end] == "\\":
+                end += 2
+                continue
+            if question.startswith(closing, end):
+                if char != "`" or (
+                    question[end - 1] != "`"
+                    and (end + len(closing) == len(question) or question[end + len(closing)] != "`")
+                ):
+                    hide(cursor, end + len(closing))
+                    cursor = end + len(closing)
+                    break
+            end += 1
+        else:
+            cursor += len(opening)  # Unbalanced syntax is left to the original QUESTION.
+
+    view = "".join(masked)
+    data_label = re.compile(
+        r"(?:^\s*(?:#{1,6}\s*)?|(?<=[.!?])\s+)(?:examples?|sample\s+(?:input|output)|input|output|"
+        r"примеры?|образец\s+(?:ввода|вывода)|пример\s+(?:ввода|вывода)|"
+        r"входные\s+данные|выходные\s+данные|ввод|вывод)\s*:", re.IGNORECASE,
+    )
+    boundary = re.compile(
+        r"^[ \t]*(?:"
+        r"(?:requirements|formatting|требования|форматирование)[ \t]*:"
+        r"|#{1,6}[ \t]+(?:requirements|formatting|требования|форматирование)[ \t]*:?(?:[ \t]+#+)?"
+        r")[ \t\r\n]*$",
+        re.IGNORECASE,
+    )
+    in_data = False
+    offset = 0
+    for line in view.splitlines(keepends=True):
+        original = question[offset:offset + len(line)]
+        if not original.strip() or boundary.match(line):
+            in_data = False
+        if in_data:
+            hide(offset, offset + len(line))
+        elif original.startswith(("    ", "\t")):
+            hide(offset, offset + len(line))
+        elif label := data_label.search(line):
+            hide(offset + label.start(), offset + len(line))
+            in_data = True
+        offset += len(line)
+    return "".join(masked)
+
+
+def build_fast_code_output_policy(question: str) -> str:
+    """Select code formatting from the authoritative question, never an ASR aid."""
+    text = _code_format_directive_view(question).casefold()
+    code_only = bool(re.search(
+        r"\b(?:only\s+(?:the\s+)?code|code\s+only|code-only|no\s+prose|without\s+prose)\b"
+        r"|только\s+код|(?:без|никаких)\s+(?:пояснен\w*|объяснен\w*|текста)", text,
+    ))
+    no_plan = code_only or bool(re.search(
+        r"\b(?:no|without)\s+(?:a\s+)?plan\b|(?:без|никакого)\s+плана", text,
+    ))
+    no_comments = bool(re.search(
+        r"\b(?:no|without)\s+(?:(?:any|code)\s+)?comments?\b"
+        r"|\bdo\s+not\s+(?:add|include|use)\s+(?:(?:any|code)\s+)?comments?\b"
+        r"|без\s+комментар\w*|(?:не\s+(?:добавляй|пиши|используй))\s+комментар\w*", text,
+    ))
+    standalone_pattern = (
+        r"\b(?:standalone|separate)\b[^.;\n]{0,80}\bcomments?\b"
+        r"|\bcomments?\b[^.;\n]{0,80}\b(?:standalone|separate)\b"
+        r"|\bcomments?\b[^.;\n]{0,80}\b(?:before|following|after|next)\b[^.;\n]{0,40}\bline\b"
+        r"|\b(?:no|without)\s+inline\s+comments?\b"
+        r"|отдельн\w*[^.;\n]{0,80}комментар\w*"
+        r"|комментар\w*[^.;\n]{0,80}(?:отдельн\w*|следующ\w+\s+строк\w*)"
+        r"|(?:перед|до|после)\s+(?:кажд\w+\s+)?(?:логическ\w+\s+)?строк\w*[^.;\n]{0,80}комментар\w*"
+    )
+    standalone_clauses = [
+        clause for clause in re.split(r"[.;\n]", text) if re.search(standalone_pattern, clause)
+    ]
+    standalone = bool(standalone_clauses)
+    sides = set()
+    unsupported_side = False
+    english_line = r"\s+(?:(?:each|every|the|a|an|any)\s+)?(?:(?:meaningful|logical|code)\s+)*lines?\b"
+    russian_line = r"\s+(?:кажд\w+\s+)?(?:(?:логическ|содержательн|значим)\w+\s+)*строк\w*\b"
+    for clause in standalone_clauses:
+        if re.search(
+            r"\bbefore(?:\s+and\s+after)?" + english_line
+            + r"|\b(?:перед|до)(?:\s+и\s+после)?" + russian_line, clause,
+        ):
+            sides.add("before")
+        if re.search(
+            r"\b(?:after|following|next)(?:\s+and\s+before)?" + english_line
+            + r"|\bпосле(?:\s+и\s+(?:перед|до))?" + russian_line
+            + r"|следующ\w+\s+строк\w*", clause,
+        ):
+            sides.add("after")
+        if re.search(r"\b(?:above|below|beside|under|над|под|сбоку)\b", clause):
+            unsupported_side = True
+    side = next(iter(sides)) if len(sides) == 1 and not unsupported_side else "unspecified"
+    placement_instructions = {
+        "before": "Put a separate comment on the line immediately before every meaningful code line; do not add inline comments or duplicate comments. ",
+        "after": "Put a separate comment on the line immediately after every meaningful code line; do not add inline comments or duplicate comments. ",
+        "unspecified": "Use separate comments and honor their placement in QUESTION; do not add inline comments or duplicate comments. ",
+    }
+    policy = "For technical_task code, honor explicit QUESTION formatting, comment placement or omission. "
+    policy += (
+        "Do not add a spoken plan. " if no_plan else
+        "Unless QUESTION explicitly requests code only, no prose or no plan, say one short spoken plan before the code. "
+    )
+    if code_only:
+        policy += "Return only the code block; do not add prose. "
+    if no_comments:
+        policy += "Do not add code comments. "
+    else:
+        if standalone:
+            policy += placement_instructions[side]
+        else:
+            policy += (
+                "Add a brief inline comment on every meaningful code line: terse what-or-why, "
+                "including imports, decorators, def lines, branches, calls, and returns. "
+                "When using that default layout, do not leave those lines bare. "
+            )
+        comment_language = "requested output language"
+        for pattern, language in (
+            (r"\brussian\s+comments?\b|\bcomments?\s+in\s+russian\b|русск\w+\s+комментар\w*|комментар\w*\s+на\s+русск\w+", "Russian"),
+            (r"\benglish\s+comments?\b|\bcomments?\s+in\s+english\b|английск\w+\s+комментар\w*|комментар\w*\s+на\s+английск\w+", "English"),
+        ):
+            if re.search(pattern, text):
+                comment_language = language
+                break
+        policy += f"Write every natural-language comment in {comment_language}. "
+    return policy + (
+        "Preserve valid syntax. Preserve every original named requirement and dependency. "
+        "Silently check the complete requested example, result/return flow "
+        "(including returned callables where used), and exception path before final code. "
+        "Do not emit reasoning or self-check narration."
+    )
+
+
 def build_fast_core_user_prompt(question: str, intent: str, language_block: str = "") -> str:
     guidance = FAST_CORE_INTENT_GUIDANCE.get(intent, FAST_CORE_INTENT_GUIDANCE["unclear"])
     prompt = f"INTENT: {intent}\nFORMAT: {guidance}\nQUESTION: {question.strip()}{language_block}"
     if intent == "technical_task":
         prompt += (
-            "\nCODE OUTPUT CONTRACT: Start with one short spoken plan. If the answer contains "
-            "code, add a brief inline comment on every meaningful code line: terse what-or-why, including "
-            "imports, decorators, def lines, branches, calls, and returns. Do not leave those lines "
-            "bare. Write every natural-language comment in the same requested output language. "
-            "Preserve valid syntax."
+            "\nCODE OUTPUT CONTRACT: Follow explicit formatting in QUESTION first. "
+            + build_fast_code_output_policy(question)
         )
     return prompt
 

@@ -3,6 +3,7 @@ import { RedisModule } from '../redis/redis.module';
 import { GatewayController } from './gateway.controller';
 import { GatewayService } from './gateway.service';
 import { BillingService } from './billing.service';
+import { PromoService } from './promo.service';
 import { GatewaySttService } from './gateway-stt.service';
 import { GatewaySttQuotaService } from './gateway-stt-quota.util';
 import { GatewaySttUploadGuard } from './gateway-stt-upload.guard';
@@ -15,6 +16,7 @@ import { GatewaySttRealtimeGateway } from './gateway-stt-realtime.gateway';
   providers: [
     GatewayService,
     BillingService,
+    PromoService,
     GatewaySttService,
     GatewaySttQuotaService,
     GatewaySttUploadGuard,

@@ -38,6 +38,58 @@ describe('overlay interview association', () => {
 
 const tempRoots: string[] = [];
 
+describe('saved calendar timezone', () => {
+  const now = new Date('2026-09-28T00:00:00Z');
+  it.each([
+    ['Europe/Moscow', '2026-09-28T07:00:00.000Z'],
+    ['Asia/Krasnoyarsk', '2026-09-28T03:00:00.000Z'],
+    ['America/Los_Angeles', '2026-09-28T17:00:00.000Z'],
+  ])('uses %s wall time for generation, validation and parsing', (timezone, expected) => {
+    const config = settings({ timezone, availability: [{ id: 'm', weekday: 1, startMinutes: 600, endMinutes: 720 }] });
+    expect(findNextInterviewSlots(config, [], now, 1)[0]?.toISOString()).toBe(expected);
+    expect(isInterviewSlotAvailable(new Date(expected), config, [], 60, now)).toBe(true);
+    expect(parseInterviewSlots('28 сентября 2026 в 10:00', now, timezone).map(d => d.toISOString())).toEqual([expected]);
+    expect(findRecruiterInterviewSlots(config, [], now, 1)[0]?.toISOString()).toBe(expected);
+  });
+  it('allows a window ending exactly at midnight in its own timezone', () => {
+    const config = settings({ timezone: 'America/Los_Angeles', availability: [{ id: 'm', weekday: 1, startMinutes: 1380, endMinutes: 1440 }] });
+    expect(isInterviewSlotAvailable(new Date('2026-09-29T06:00:00Z'), config, [], 60, now)).toBe(true);
+    expect(findNextInterviewSlots(config, [], now, 1)[0]?.toISOString()).toBe('2026-09-29T06:00:00.000Z');
+  });
+  it('bases relative dates on the saved date across UTC midnight', () => {
+    expect(parseInterviewSlots('завтра в 10:00', new Date('2026-09-28T22:00:00Z'), 'Europe/Moscow')[0]?.toISOString()).toBe('2026-09-30T07:00:00.000Z');
+  });
+  it('rejects DST gaps and chooses the first fold instant', () => {
+    expect(parseInterviewSlots('8 марта 2026 в 02:30', new Date('2026-03-01T00:00:00Z'), 'America/New_York')).toEqual([]);
+    expect(parseInterviewSlots('1 ноября 2026 в 01:30', new Date('2026-10-30T00:00:00Z'), 'America/New_York')[0]?.toISOString()).toBe('2026-11-01T05:30:00.000Z');
+  });
+  it('keeps a valid duration spanning the repeated hour available at its earliest instant', () => {
+    const config = settings({ timezone: 'America/New_York', availability: [{ id: 'fold', weekday: 0, startMinutes: 60, endMinutes: 180 }] });
+    const before = new Date('2026-11-01T00:00:00Z');
+    expect(isInterviewSlotAvailable(new Date('2026-11-01T05:00:00Z'), config, [], 60, before)).toBe(true);
+    expect(findNextInterviewSlots(config, [], before, 1)[0]?.toISOString()).toBe('2026-11-01T05:00:00.000Z');
+  });
+  it('rejects a fold interval whose endpoints fit but whose interior leaves availability', () => {
+    const config = settings({ timezone: 'America/New_York', defaultDurationMin: 60,
+      availability: [{ id: 'short-fold', weekday: 0, startMinutes: 90, endMinutes: 105 }] });
+    const before = new Date('2026-11-01T00:00:00Z');
+    // 05:30Z = 01:30 EDT; 06:30Z = 01:30 EST. The intervening 01:50 EDT
+    // and 01:00 EST both fall outside the configured 01:30–01:45 window.
+    expect(isInterviewSlotAvailable(new Date('2026-11-01T05:30:00Z'), config, [], 60, before)).toBe(false);
+    expect(findNextInterviewSlots(config, [], before, 1)).toEqual([]);
+  });
+  it('allows a short call in either fold occurrence and an end exactly at the transition', () => {
+    const config = settings({ timezone: 'America/New_York',
+      availability: [{ id: 'fold-end', weekday: 0, startMinutes: 90, endMinutes: 120 }] });
+    const before = new Date('2026-11-01T00:00:00Z');
+    expect(isInterviewSlotAvailable(new Date('2026-11-01T05:30:00Z'), config, [], 30, before)).toBe(true);
+    expect(isInterviewSlotAvailable(new Date('2026-11-01T06:30:00Z'), config, [], 30, before)).toBe(true);
+  });
+  it('falls back safely for invalid stored zones', () => {
+    expect(() => formatRecruiterInterviewSlotRu(now, now, 'Not/AZone')).not.toThrow();
+  });
+});
+
 afterEach(() => {
   for (const root of tempRoots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
@@ -51,12 +103,23 @@ function settings(overrides: Partial<InterviewCalendarSettings> = {}): Interview
     ],
     defaultDurationMin: 60,
     minimumNoticeMin: 0,
-    timezone: 'Asia/Krasnoyarsk',
+    timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
     ...overrides,
   };
 }
 
 describe('interview message parsing', () => {
+  it.each(['31 февраля 2027 в 15:00', '31.02.2027 в 15:00', '29 февраля в 15:00'])(
+    'rejects an impossible calendar day: %s', (text) => {
+      expect(parseInterviewSlots(`Встреча ${text}`, new Date(2026, 8, 27))).toEqual([]);
+    },
+  );
+
+  it.each(['Не подходит первый вариант', 'Не подтверждаю встречу 28 сентября 2026 в 11:00'])(
+    'does not classify a rejection as confirmation: %s', (text) => {
+      expect(analyzeInterviewMessage(text, new Date(2026, 8, 27)).isConfirmation).toBe(false);
+    },
+  );
   it('extracts a relative Russian date, time and technical stage', () => {
     const now = new Date(2026, 7, 6, 10, 0);
     const analysis = analyzeInterviewMessage(
@@ -117,6 +180,31 @@ describe('interview message parsing', () => {
 });
 
 describe('availability and conflicts', () => {
+  const offered = ['2026-09-28T04:00:00.000Z', '2026-09-28T09:00:00.000Z'];
+  it.each(['Первый вариант не устраивает', 'Первый вариант — не сейчас', 'Не против первого варианта'])(
+    'requires clarification for standalone negation instead of choosing a slot: %s', (text) => {
+      expect(chooseThreadSlot(text, offered)).toBeNull();
+    },
+  );
+  it.each(['Не подходит первый вариант', 'Нет, первый вариант', 'Не первый вариант', 'Отлично', 'Давайте первый или второй вариант', 'Давайте третий вариант'])(
+    'does not guess a rejected or ambiguous choice: %s', (text) => {
+      expect(chooseThreadSlot(text, offered)).toBeNull();
+    },
+  );
+  it.each(['Не подходит', 'Подумаю', 'Не могу в это время'])(
+    'requires positive confirmation even for a single slot: %s', (text) => {
+      expect(chooseThreadSlot(text, offered.slice(0, 1))).toBeNull();
+    },
+  );
+  it.each(['invalid', '2027-02-31T04:00:00.000Z'])(
+    'does not select an invalid offered date: %s', (slot) => {
+      expect(chooseThreadSlot('Давайте первый вариант', [slot])).toBeNull();
+    },
+  );
+  it('keeps unambiguous ordinal and single-slot positive confirmations', () => {
+    expect(chooseThreadSlot('Давайте второй вариант', offered)?.toISOString()).toBe(offered[1]);
+    expect(chooseThreadSlot('Отлично', [offered[0]])?.toISOString()).toBe(offered[0]);
+  });
   const monday = new Date(2026, 7, 10, 10, 0);
 
   it('accepts only slots fully inside a configured interval', () => {
@@ -219,6 +307,34 @@ describe('availability and conflicts', () => {
 });
 
 describe('InterviewCalendarStore', () => {
+  it('retains a completed HH stage and its outcome when rescheduling and cancelling the next stage', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'skillcue-calendar-history-'));
+    tempRoots.push(root);
+    const store = new InterviewCalendarStore(root);
+    const base = { negotiationKey: 'QA\u0000Acme', vacancyTitle: 'QA', companyName: 'Acme' };
+    const old = store.scheduleFromNegotiation({ ...base, type: 'hr', status: 'confirmed', start: new Date('2026-09-25T04:00:00Z') }).events[0];
+    store.saveOutcome(old.id, {
+      sessionId: 'hr-session', headline: 'HR complete', facts: ['role'], conditions: [], nextSteps: ['technical'], openQuestions: [], createdAt: '2026-09-25T05:00:00Z',
+    }, new Date('2026-09-25T05:00:00Z'));
+    const completed = store.getEvent(old.id);
+    store.scheduleFromNegotiation({ ...base, type: 'technical', status: 'confirmed', start: new Date('2026-09-28T04:00:00Z') });
+    expect(store.getState().events).toHaveLength(2);
+    const next = store.getState().events.find((event) => event.id !== old.id)!;
+    expect(next.journeyId).toBe(completed?.journeyId);
+    expect(next.sessionId).toBeUndefined();
+    expect(next.completedAt).toBeUndefined();
+    expect(next.outcome).toBeUndefined();
+    store.scheduleFromNegotiation({ ...base, type: 'technical', status: 'confirmed', start: new Date('2026-09-29T04:00:00Z') });
+    expect(store.getState().events).toHaveLength(2);
+    expect(store.getEvent(next.id)?.startAt).toBe('2026-09-29T04:00:00.000Z');
+    store.cancelNegotiation(base.negotiationKey);
+    const restored = new InterviewCalendarStore(root);
+    expect(restored.getEvent(old.id)).toEqual(completed);
+    expect(restored.getEvent(next.id)?.status).toBe('cancelled');
+    restored.upsertEvent({ ...completed!, notes: 'Explicit history correction' });
+    expect(restored.getEvent(old.id)?.notes).toBe('Explicit history correction');
+    expect(restored.getState().events).toHaveLength(2);
+  });
   it('persists availability and deduplicates an HH event by negotiation', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'skillcue-calendar-'));
     tempRoots.push(root);
@@ -287,7 +403,8 @@ describe('InterviewCalendarStore', () => {
       vacancyTitle: 'QA Automation',
       companyName: 'Acme',
       type: 'hr',
-      status: 'completed',
+      status: 'confirmed',
+      completedAt: '2026-08-10T04:30:00.000Z',
       startAt: '2026-08-10T04:00:00.000Z',
       endAt: '2026-08-10T04:30:00.000Z',
       source: 'manual',

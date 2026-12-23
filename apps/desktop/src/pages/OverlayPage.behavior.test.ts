@@ -502,9 +502,16 @@ describe('overlay request behavior', () => {
     const runAt = overlaySource.indexOf('const runScreenAssist = useCallback');
     const captureAt = overlaySource.indexOf('onCaptured: (capturedImage) =>', runAt);
     const exchangeAt = overlaySource.indexOf('setExchange({', runAt);
+    const startStreamAt = overlaySource.indexOf(
+      'startStream: (capturedImage, handlers) =>',
+      captureAt,
+    );
+    const terminalAt = overlaySource.indexOf('onTerminal: (result) =>', startStreamAt);
     expect(captureAt).toBeGreaterThan(runAt);
     expect(exchangeAt).toBeGreaterThan(captureAt);
-    expect(overlaySource.slice(captureAt, captureAt + 1_200)).toContain('effectiveQuestion,');
+    expect(startStreamAt).toBeGreaterThan(exchangeAt);
+    expect(terminalAt).toBeGreaterThan(startStreamAt);
+    expect(overlaySource.slice(startStreamAt, terminalAt)).toContain('effectiveQuestion,');
     expect(mainSource).toContain('captureScreenWithoutOverlay(');
     expect(mainSource).toContain('screenCaptureCoordinator.run(');
     expect(mainSource).toContain("showOverlayWindow(currentOverlay, 'inactive')");

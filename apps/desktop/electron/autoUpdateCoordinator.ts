@@ -15,6 +15,7 @@ export function createAutoUpdateCoordinator(deps: AutoUpdateDeps) {
   let installRequested = false;
   let installScheduled = false;
   let installStarted = false;
+  let installScheduleId = 0;
 
   const publishWaiting = () => {
     if (!downloadedVersion) return;
@@ -30,8 +31,10 @@ export function createAutoUpdateCoordinator(deps: AutoUpdateDeps) {
     if (installScheduled) return;
 
     installScheduled = true;
+    const scheduleId = ++installScheduleId;
     deps.publish({ state: 'installing', version: downloadedVersion });
     deps.schedule(() => {
+      if (scheduleId !== installScheduleId) return;
       installScheduled = false;
       if (!downloadedVersion || installStarted) return;
       if (live) {
@@ -73,6 +76,7 @@ export function createAutoUpdateCoordinator(deps: AutoUpdateDeps) {
       installRequested = false;
       installScheduled = false;
       installStarted = false;
+      installScheduleId += 1;
       deps.publish({ state: 'none' });
     },
     resetAfterError(message: string): void {
@@ -82,6 +86,7 @@ export function createAutoUpdateCoordinator(deps: AutoUpdateDeps) {
       installRequested = false;
       installScheduled = false;
       installStarted = false;
+      installScheduleId += 1;
       deps.publish({ state: 'error', message });
     },
   };

@@ -4,8 +4,9 @@ export const SYSTEM_AUDIO_NO_SIGNAL_MS = 30_000;
 export const SYSTEM_ONLY_AUDIO_NO_SIGNAL_MS = 8_000;
 export const MIN_MIC_SPEECH_STARTS_FOR_SYSTEM_WARNING = 3;
 export const SYSTEM_NO_SIGNAL_WARNING = 'system_no_signal_after_mic_speech' as const;
+export const SYSTEM_CAPTURE_FAILED_WARNING = 'system_capture_failed' as const;
 
-export type LiveSourceHealthWarning = typeof SYSTEM_NO_SIGNAL_WARNING;
+export type LiveSourceHealthWarning = typeof SYSTEM_NO_SIGNAL_WARNING | typeof SYSTEM_CAPTURE_FAILED_WARNING;
 export type LiveSourceHealthTransition = 'warning' | 'recovered';
 
 export interface LiveSourceHealthResult {
@@ -49,10 +50,11 @@ function emptySourceState(requested: boolean): LiveSourceState {
 export class LiveSourceHealth {
   private sources: Record<AudioSource, LiveSourceState>;
   private warning: LiveSourceHealthWarning | null = null;
+  private systemCaptureFailed = false;
 
   private clearWarningWithoutRecovery(): void {
-    this.warning = null;
-    this.sources.system.warning = null;
+    this.warning = this.systemCaptureFailed ? SYSTEM_CAPTURE_FAILED_WARNING : null;
+    this.sources.system.warning = this.warning;
   }
 
   constructor(
@@ -74,6 +76,7 @@ export class LiveSourceHealth {
     if (current.captureEpoch != null && captureEpoch <= current.captureEpoch) {
       return { warning: this.warning, transition: null };
     }
+    if (source === 'system') this.systemCaptureFailed = false;
     this.sources[source] = {
       ...emptySourceState(current.requested),
       ready: true,
@@ -85,6 +88,7 @@ export class LiveSourceHealth {
   }
 
   markCapturePending(source: AudioSource): LiveSourceHealthResult {
+    if (source === 'system') this.systemCaptureFailed = false;
     const current = this.sources[source];
     this.sources[source] = {
       ...emptySourceState(current.requested),
@@ -95,7 +99,17 @@ export class LiveSourceHealth {
   }
 
   markSourceRemoved(source: AudioSource): LiveSourceHealthResult {
-    return this.markCapturePending(source);
+    const previousWarning = this.warning;
+    this.markCapturePending(source);
+    if (source === 'system' && this.sources.system.requested) {
+      this.systemCaptureFailed = true;
+      this.clearWarningWithoutRecovery();
+      return {
+        warning: this.warning,
+        transition: previousWarning === SYSTEM_CAPTURE_FAILED_WARNING ? null : 'warning',
+      };
+    }
+    return { warning: this.warning, transition: null };
   }
 
   observeAudioFrame(
@@ -130,6 +144,7 @@ export class LiveSourceHealth {
   }
 
   evaluate(atMs = this.now()): LiveSourceHealthResult {
+    if (this.systemCaptureFailed) return { warning: this.warning, transition: null };
     const system = this.sources.system;
     const mic = this.sources.mic;
     const systemEvidenceObserved =

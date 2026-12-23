@@ -47,9 +47,9 @@ function yesNo(value: boolean | null | undefined): string {
 }
 
 function observed(value: number | null | undefined, schemaVersion: number | undefined): string {
-  if (value === undefined) return 'не записано';
+  if (Number.isFinite(value)) return 'да';
   if (value === null) return schemaVersion === 2 ? 'нет' : 'не записано';
-  return 'да';
+  return 'не записано';
 }
 
 function escapeCell(value: unknown): string {
@@ -162,15 +162,22 @@ export function buildSessionDebugReport(input: {
   ));
   const lowQualityEvents = events.filter((event) => event.type === 'low_quality');
   const warningEvents = events.filter((event) => event.type === 'source_warning');
-  const degradedSources = diagnostics?.schemaVersion === 2
-    ? Object.entries(health).filter(([, evidence]) => {
-      const hasSignalEvidence = Object.prototype.hasOwnProperty.call(evidence, 'firstSignalAtMs');
-      const hasSpeechEvidence = Object.prototype.hasOwnProperty.call(evidence, 'firstSpeechAtMs');
-      return evidence.requested === true && (
-        (hasSignalEvidence && evidence.firstSignalAtMs === null)
-        || (hasSpeechEvidence && evidence.firstSpeechAtMs === null)
-      );
-    })
+  const sourcesWithSpeech = ['mic', 'system'].filter((source) => (
+    Number.isFinite(health[source]?.firstSpeechAtMs)
+    || events.some((event) => event.source === source && (
+      event.type === 'speech_started'
+      || ((event.type === 'partial' || event.type === 'final') && Boolean(event.text?.trim()))
+    ))
+    || exchanges.some((exchange) => exchange.stt?.source === source
+      && typeof exchange.question === 'string' && Boolean(exchange.question.trim()))
+  ));
+  const sourcesWithoutRecordedEvidence = diagnostics?.schemaVersion === 2
+    ? Object.entries(health).filter(([source, evidence]) => (
+      evidence.requested === true
+      && evidence.firstSignalAtMs === null
+      && evidence.firstSpeechAtMs === null
+      && !sourcesWithSpeech.includes(source)
+    ))
     : [];
   const parts = [
     '# Отчёт SkillCue по сессии', '',
@@ -201,9 +208,16 @@ export function buildSessionDebugReport(input: {
   if (Object.keys(health).length === 0) {
     parts.push('Подробные признаки готовности, сигнала и речи не записаны этой версией.');
   } else {
-    parts.push('| Канал | Запрошен | Готов | Сигнал | Речь | Предупреждение |', '|---|---|---|---|---|---|');
+    parts.push('Последний снимок состояния захвата (признаки текущего периода захвата, не всей сессии):', '',
+      '| Канал | Запрошен | Готов | Сигнал | Речь | Предупреждение |', '|---|---|---|---|---|---|');
     Object.entries(health).forEach(([source, evidence]) => {
       parts.push(`| ${escapeCell(source)} | ${yesNo(evidence.requested)} | ${yesNo(evidence.ready)} | ${observed(evidence.firstSignalAtMs, diagnostics?.schemaVersion)} | ${observed(evidence.firstSpeechAtMs, diagnostics?.schemaVersion)} | ${escapeCell(evidence.warning || '—')} |`);
+    });
+  }
+  if (sourcesWithSpeech.length) {
+    parts.push('', 'Исторические признаки речи не подтверждают текущую готовность и не отменяют предупреждения последнего снимка.');
+    sourcesWithSpeech.forEach((source) => {
+      parts.push(`- Канал ${source}: речь наблюдалась в сохранённой диагностике; измеренный сигнал из этого не следует.`);
     });
   }
 
@@ -220,8 +234,8 @@ export function buildSessionDebugReport(input: {
       parts.push(`- Самый медленный этап: ${slowest} (STT max ${ms(maxStt)}, LLM max ${ms(maxLlm)}).`);
     }
     parts.push(`- Ошибок live: ${errorEvents.length}; ошибок снимка экрана: ${screens.filter((screen) => screen.status === 'error').length}; переподключений: ${reconnectEvents.length}; low_quality: ${lowQualityEvents.length}; предупреждений источника: ${warningEvents.length}.`);
-    degradedSources.forEach(([source]) => {
-      parts.push(`- Запрошенный канал ${escapeCell(source)} не показал сигнал или речь; источник деградирован или не подтверждён.`);
+    sourcesWithoutRecordedEvidence.forEach(([source]) => {
+      parts.push(`- Для запрошенного канала ${escapeCell(source)} в последнем снимке состояния захвата и сохранённой диагностике нет признаков сигнала или речи. Это не доказывает отсутствие аудио за всю сессию: история может быть неполной.`);
     });
   }
 
@@ -260,7 +274,7 @@ export function buildSessionDebugReport(input: {
   } else {
     parts.push('| От старта | Событие | Канал | Детали |', '|---:|---|---|---|');
     events.forEach((event) => {
-      parts.push(`| ${event.tMs} мс | ${escapeCell(event.type)} | ${escapeCell(event.source ?? event.speaker ?? '—')} | ${escapeCell(eventDetail(event) || '—')} |`);
+      parts.push(`| ${event.tMs} мс | ${escapeCell(event.type)} | ${escapeCell(event.source ?? '—')} | ${escapeCell(eventDetail(event) || '—')} |`);
     });
   }
 

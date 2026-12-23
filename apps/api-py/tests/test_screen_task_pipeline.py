@@ -12,6 +12,7 @@ from app.services.screen_answer_validator import validate_screen_answer
 from app.services.screen_task_pipeline import (
     ScreenTaskPipelineError,
     _format_sql_line_comments,
+    _generate_code_answer,
     _ground_sql_observation,
     _ScreenObservation,
     _validation_input,
@@ -28,6 +29,34 @@ from app.services.screen_task_state import (
     deserialize_screen_task_state,
     serialize_screen_task_state,
 )
+
+
+@pytest.mark.asyncio
+async def test_python_comment_layout_at_screen_pipeline_boundary() -> None:
+    replies = iter([
+        _observation(
+            task_kind="code", response_kind="code_solution", code_language="python",
+            visible_text="def add(a, b): return the sum of a and b.",
+            claim="Вернуть сумму", evidence="Видна функция add", finding_kind="requirement",
+            required_python_signatures=("def add(a, b):",), constraints=(),
+        ),
+        "Вернуть сумму аргументов.\n\n```python\ndef add(a, b):\n    return a + b  # Вернуть сумму.\n```",
+    ])
+    phases = []
+
+    async def complete(*args, **kwargs):
+        phases.append(kwargs["screen_workload_phase"])
+        return next(replies)
+
+    result = await run_screen_task_pipeline(
+        previous_images=(), current_image="data:image/jpeg;base64,YWRk",
+        latest_correction="Реши задание.", context="", prior_solution_summary=None,
+        task_action="new", task_state=None, provider="openai", model="test/no-network",
+        max_tokens=1200, reasoning=None, now_ms=1000, complete=complete,
+    )
+    expected_code = 'def add(a, b):\n    return a + b\n    # Вернуть сумму.\n'
+    assert expected_code in result.answer
+    assert phases == ['observation', 'answer']
 
 
 def _assert_every_json_object_is_openai_strict(schema: dict) -> None:
@@ -132,6 +161,189 @@ def _observation(
 def _grounding_ids(image: str) -> tuple[str, str]:
     digest = hashlib.sha256(image.encode("utf-8")).hexdigest()[:16]
     return f"f-{digest}-1", f"s-{digest}-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_draft", [None, "", "malformed", "wrong_signature", "pragma"])
+async def test_python_comment_layout_function_repairs_and_fallback(first_draft) -> None:
+    source = "Сложить аргументы.\n\n```python\ndef add(a, b):\n    return a + b  # Вернуть сумму.\n```"
+    expected = "Сложить аргументы.\n\n```python\ndef add(a, b):\n    return a + b\n    # Вернуть сумму.\n```"
+    malformed = "Сложить аргументы.\n\n```python\ndef add(a, b):\n    return (a + b  # Незакрытая скобка.\n```"
+    wrong_signature = "Вычесть аргументы.\n\n```python\ndef subtract(a, b):\n    return a - b  # Вычислить разность.\n```"
+    pragma = "Сложить аргументы.\n\n```python\ndef add(a, b):\n    return a + b  # noqa: E501\n```"
+    drafts = {"": "", "malformed": malformed, "wrong_signature": wrong_signature, "pragma": pragma}
+    replies = iter([
+        _observation(
+            task_kind="code", response_kind="code_solution", code_language="python",
+            visible_text="def add(a, b): return the sum of a and b.",
+            claim="Вернуть сумму", evidence="Функция add", finding_kind="requirement",
+            required_python_signatures=("def add(a, b):",), constraints=(),
+        ),
+        *([drafts[first_draft]] if first_draft is not None else []),
+        source,
+    ])
+    calls = []
+
+    async def complete(messages, *args, **kwargs):
+        calls.append({"messages": messages, **kwargs})
+        return next(replies)
+
+    result = await run_screen_task_pipeline(
+        previous_images=(), current_image="data:image/jpeg;base64,YWRkLXJlcGFpcg==",
+        latest_correction="Реши задание.", context="", prior_solution_summary=None,
+        task_action="new", task_state=None, provider="openai", model="test/no-network",
+        max_tokens=1200, reasoning=None, now_ms=1000, complete=complete,
+    )
+    assert result.answer == (pragma if first_draft == "pragma" else expected)
+    phases = [call["screen_workload_phase"] for call in calls]
+    assert phases == ["observation", "answer"] + (
+        ["repair"] if first_draft in ("", "malformed", "wrong_signature") else []
+    )
+    state = deserialize_screen_task_state(result.serialized_task_state)
+    validation = validate_screen_answer(_validation_input(
+        result.answer, state=state, latest_correction="Реши задание.",
+    ))
+    assert validation.valid
+    assert validation.issue_codes == ()
+    if first_draft == "malformed":
+        assert malformed in calls[2]["messages"][-1]["content"]
+        assert "python_syntax_invalid" in calls[2]["messages"][-1]["content"]
+    if first_draft == "wrong_signature":
+        # Presentation changes the candidate, but repair must still see the raw draft.
+        assert wrong_signature in calls[2]["messages"][-1]["content"]
+        assert "public_signature_missing" in calls[2]["messages"][-1]["content"]
+
+
+_LAYOUT_PYTEST_SOURCE = '''import pytest  # Импортировать pytest.
+from calculator import add  # Использовать готовую функцию.
+
+@pytest.mark.parametrize(
+    "a,b,expected",  # Параметры теста.
+    [(2, 3, 5), (-2, 2, 0), (1.5, 2.5, 4.0), ("a", "b", "ab")],  # Примеры.
+)
+def test_add(a, b, expected):
+    assert add(a, b) == expected  # Проверить сумму.
+
+def test_mixed_types():
+    with pytest.raises(TypeError):  # Проверить исключение.
+        add("a", 1)  # Передать разные типы.
+'''
+_LAYOUT_PYTEST_EXPECTED = '''import pytest
+# Импортировать pytest.
+from calculator import add
+# Использовать готовую функцию.
+
+@pytest.mark.parametrize(
+    "a,b,expected",
+    [(2, 3, 5), (-2, 2, 0), (1.5, 2.5, 4.0), ("a", "b", "ab")],
+)
+# Параметры теста.
+# Примеры.
+def test_add(a, b, expected):
+    assert add(a, b) == expected
+    # Проверить сумму.
+
+def test_mixed_types():
+    with pytest.raises(TypeError):
+    # Проверить исключение.
+        add("a", 1)
+        # Передать разные типы.
+'''
+_LAYOUT_CLASS_SOURCE = '''class Counter:
+    def total(self, a, b):
+        return a + b  # Вернуть сумму.
+'''
+_LAYOUT_CLASS_EXPECTED = '''class Counter:
+    def total(self, a, b):
+        return a + b
+        # Вернуть сумму.
+'''
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("needs_repair", [False, True])
+@pytest.mark.parametrize(("shape", "source", "expected", "visible_text", "calls_required"), [
+    ("pytest", _LAYOUT_PYTEST_SOURCE, _LAYOUT_PYTEST_EXPECTED,
+     "Write pytest tests for existing calculator.add(a, b): (2,3,5), (-2,2,0), "
+     "(1.5,2.5,4.0), strings ('a','b','ab'), mixed str/int raises TypeError. "
+     "Use parametrization and import add, never redefine it.", ("add", "pytest.raises")),
+    ("class", _LAYOUT_CLASS_SOURCE, _LAYOUT_CLASS_EXPECTED,
+     "Write class Counter with method def total(self, a, b): returning a + b.", ()),
+])
+async def test_python_comment_layout_json_modules_at_screen_pipeline_boundary(
+    needs_repair, shape, source, expected, visible_text, calls_required,
+) -> None:
+    draft = json.dumps({"explanation": "Проверить видимые требования.", "code": source}, ensure_ascii=False)
+    replies = iter([
+        _observation(
+            task_kind="code", response_kind="code_solution", code_language="python",
+            python_shape=shape, visible_text=visible_text, claim="Сохранить контракт",
+            evidence=visible_text, finding_kind="requirement", constraints=(),
+            required_python_calls=calls_required,
+        ),
+        *([json.dumps({"explanation": "Проверить требования.", "code": "value = 1"})]
+          if needs_repair else []),
+        draft,
+    ])
+    calls = []
+
+    async def complete(messages, *args, **kwargs):
+        calls.append({"messages": messages, **kwargs})
+        return next(replies)
+
+    result = await run_screen_task_pipeline(
+        previous_images=(), current_image="data:image/jpeg;base64,bW9kdWxl",
+        latest_correction="Дай полный модуль.", context="", prior_solution_summary=None,
+        task_action="new", task_state=None, provider="openai", model="test/no-network",
+        max_tokens=1200, reasoning=None, now_ms=1000, complete=complete,
+    )
+    assert result.answer == f"Проверить видимые требования.\n\n```python\n{expected}```"
+    assert [call["screen_workload_phase"] for call in calls] == (
+        ["observation", "answer"] + (["repair"] if needs_repair else [])
+    )
+    assert all("response_format" in call for call in calls)
+    state = deserialize_screen_task_state(result.serialized_task_state)
+    assert state.requirements.python_shape.value == shape
+    validation = validate_screen_answer(_validation_input(
+        result.answer, state=state, latest_correction="Дай полный модуль.",
+    ))
+    assert validation.valid
+    assert validation.issue_codes == ()
+    if shape == "pytest":
+        assert '[(2, 3, 5), (-2, 2, 0), (1.5, 2.5, 4.0), ("a", "b", "ab")]' in result.answer
+        assert 'with pytest.raises(TypeError):' in result.answer
+        assert 'from calculator import add' in result.answer
+        assert 'def add(' not in result.answer
+
+
+@pytest.mark.asyncio
+async def test_python_comment_layout_unsafe_remains_existing_validation_error() -> None:
+    malformed = "```python\ndef add(a, b):\n    return (a + b  # Keep invalid.\n```"
+    replies = iter([
+        _observation(
+            task_kind="code", response_kind="code_solution", code_language="python",
+            visible_text="def add(a, b): sum arguments.", claim="Сложить аргументы",
+            evidence="Функция add", finding_kind="requirement", constraints=(),
+            required_python_signatures=("def add(a, b):",),
+        ), malformed, malformed, malformed,
+    ])
+    phases = []
+
+    async def complete(*args, **kwargs):
+        phases.append(kwargs["screen_workload_phase"])
+        return next(replies)
+
+    with pytest.raises(ScreenTaskPipelineError) as caught:
+        await run_screen_task_pipeline(
+            previous_images=(), current_image="data:image/jpeg;base64,aW52YWxpZA==",
+            latest_correction="Реши задание.", context="", prior_solution_summary=None,
+            task_action="new", task_state=None, provider="openai", model="test/no-network",
+            max_tokens=1200, reasoning=None, now_ms=1000, complete=complete,
+        )
+    assert caught.value.code == "invalid_screen_answer"
+    assert "python_syntax_invalid" in caught.value.issue_codes
+    assert not any("style" in issue or "comment" in issue for issue in caught.value.issue_codes)
+    assert phases == ["observation", "answer", "repair", "repair"]
 
 
 def _analysis_draft(images: tuple[str, ...], *texts: str) -> str:
@@ -2573,6 +2785,198 @@ select logs.id from logs;
     assert "округлить его до двух знаков" in explanation
     assert "сортировать по avg_ms" in explanation
     assert "Запрос соединяет" not in explanation
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ("select count(*) as count from orders;", "SELECT COUNT(*) AS count FROM orders;"),
+        ("select count, round, year from orders;", "SELECT count, round, year FROM orders;"),
+        ("select o.count, o.left from orders as o;", "SELECT o.count, o.left FROM orders AS o;"),
+        ("select count(*) count from orders;", "SELECT COUNT(*) count FROM orders;"),
+        ("select count from count;", "SELECT count FROM count;"),
+        ("select 1 over, 2 window, 3 offset from orders;",
+         "SELECT 1 over, 2 window, 3 offset FROM orders;"),
+        ("select asc, desc, by, end, like, interval, nulls, partition, recursive, with from orders;",
+         "SELECT asc, desc, by, end, like, interval, nulls, partition, recursive, with FROM orders;"),
+        ("select count(*) as \"count\", 'count select' from orders; -- count select\n",
+         "SELECT COUNT(*) AS \"count\", 'count select' FROM orders; -- count select\n"),
+        ("select count /* count select */ from orders;", "SELECT count /* count select */ FROM orders;"),
+        ("select extract(year from created_at) as year from orders;",
+         "SELECT EXTRACT(YEAR FROM created_at) AS year FROM orders;"),
+        ("select count from orders order by count desc nulls last;",
+         "SELECT count FROM orders ORDER BY count DESC NULLS LAST;"),
+    ],
+)
+def test_sql_formatting_preserves_names_in_their_syntactic_roles(sql, expected):
+    formatted = _format_sql_line_comments(f"```sql\n{sql}\n```")
+    # Moving a trailing comment to its own line is an independent presentation rule.
+    expected = expected.replace("; --", ";\n--")
+    assert formatted == f"```sql\n{expected}\n```"
+
+
+@pytest.mark.parametrize(("sql", "expected"), [
+    ("with recursive paths as (select id from nodes) select id from paths;",
+     "WITH RECURSIVE paths AS (SELECT id FROM nodes) SELECT id FROM paths;"),
+    ("select sum(cost) over (partition by year order by day desc) from orders;",
+     "SELECT SUM(cost) OVER (PARTITION BY year ORDER BY day DESC) FROM orders;"),
+    ("select case when id > 0 then 1 else 0 end as result from orders;",
+     "SELECT CASE WHEN id > 0 THEN 1 ELSE 0 END AS result FROM orders;"),
+    ("select id from orders where status like 'paid%' order by id asc limit 5 offset 2;",
+     "SELECT id FROM orders WHERE status LIKE 'paid%' ORDER BY id ASC LIMIT 5 OFFSET 2;"),
+    ("select interval '1' day as delay;", "SELECT INTERVAL '1' DAY AS delay;"),
+    ("select count from orders where count = :count;", "SELECT count FROM orders WHERE count = :count;"),
+    ("select count from orders where count = %(count)s;", "SELECT count FROM orders WHERE count = %(count)s;"),
+    ("select name from orders where name = %(имя)s;", "SELECT name FROM orders WHERE name = %(имя)s;"),
+])
+def test_contextual_sql_syntax_remains_uppercase(sql, expected):
+    assert _format_sql_line_comments(f"```sql\n{sql}\n```") == f"```sql\n{expected}\n```"
+
+
+def _count_answer() -> str:
+    return """Посчитать записи и вернуть точное имя результата.
+
+```sql
+SELECT COUNT(*) AS count
+-- Посчитать записи.
+FROM orders;
+-- Использовать таблицу заказов.
+```"""
+
+
+@pytest.mark.asyncio
+async def test_code_generator_preserves_executable_result_column_contract():
+    state = ScreenTaskState(
+        task_kind=TaskKind.CODE,
+        response_kind=ScreenResponseKind.CODE_SOLUTION,
+        requirements=ScreenTaskRequirements(
+            objective="Посчитать записи orders, вернуть поле count.",
+            code_language=ScreenCodeLanguage.SQL,
+            expected_sql_statement_kind=SqlStatementKind.SELECT,
+            required_sql_identifiers=("count",),
+        ),
+        ttl=ScreenTaskTtl(created_at_ms=1000, updated_at_ms=1000, expires_at_ms=100000),
+    )
+    phases = []
+
+    async def complete(*args, **kwargs):
+        phases.append(kwargs["screen_workload_phase"])
+        return _count_answer()
+
+    answer = await _generate_code_answer(
+        state=state, latest_correction="", provider="openai", model="test/no-network",
+        max_tokens=1200, reasoning=None, complete=complete,
+    )
+    assert phases == ["answer"]
+    sql = re.search(r"```sql\s*\n(.*?)```", answer, re.S).group(1)
+    with sqlite3.connect(":memory:") as db:
+        db.execute("CREATE TABLE orders(id INTEGER)")
+        result = db.execute(sql)
+        assert result.description[0][0] == "count"
+        assert result.fetchone() == (0,)
+    assert validate_screen_answer(_validation_input(answer, state=state, latest_correction="")).valid
+
+
+@pytest.mark.asyncio
+async def test_code_generator_validates_final_formatting_on_every_attempt(monkeypatch):
+    from app.services import screen_task_pipeline
+
+    state = ScreenTaskState(
+        task_kind=TaskKind.CODE,
+        response_kind=ScreenResponseKind.CODE_SOLUTION,
+        requirements=ScreenTaskRequirements(
+            objective="Посчитать записи orders, вернуть поле count.",
+            code_language=ScreenCodeLanguage.SQL,
+            expected_sql_statement_kind=SqlStatementKind.SELECT,
+            required_sql_identifiers=("orders", "count"),
+        ),
+        ttl=ScreenTaskTtl(created_at_ms=1000, updated_at_ms=1000, expires_at_ms=100000),
+    )
+    # Simulate a presentation regression at the formatter boundary; the real
+    # validator and bounded answer/repair orchestration must reject its output.
+    monkeypatch.setattr(screen_task_pipeline, "_format_sql_line_comments",
+                        lambda answer: answer.replace("FROM orders", "FROM changed_table"))
+    phases = []
+
+    async def complete(*args, **kwargs):
+        phases.append(kwargs["screen_workload_phase"])
+        return _count_answer()
+
+    with pytest.raises(ScreenTaskPipelineError) as caught:
+        await _generate_code_answer(
+            state=state, latest_correction="", provider="openai", model="test/no-network",
+            max_tokens=1200, reasoning=None, complete=complete,
+        )
+    assert caught.value.code == "invalid_screen_answer"
+    assert phases == ["answer", "repair", "repair"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("new_task", [True, False])
+async def test_retained_sql_task_switches_only_for_an_explicit_new_observation(new_task):
+    first_image = "data:image/jpeg;base64,b2xkLXNxbA=="
+    next_image = "data:image/jpeg;base64,bmV4dC10YXNr"
+    first_observation = _observation(
+        task_kind="code", response_kind="code_solution", code_language="sql",
+        expected_sql_statement_kind="select", visible_text="Схема orders(id), вернуть count.",
+        claim="Посчитать записи", evidence="Таблица orders", finding_kind="requirement",
+        required_sql_identifiers=("count",), public_contract=("Вернуть поле count",),
+        constraints=("Использовать только orders",),
+    )
+    next_observation = _observation(
+        task_kind="code", response_kind="code_solution",
+        code_language="python" if new_task else "sql",
+        expected_sql_statement_kind=None if new_task else "select",
+        correction_mode="exact_new" if new_task else "accumulate",
+        visible_text="Новая задача: def identity(value): вернуть значение." if new_task else "Схема orders(id), продолжить подсчёт.",
+        claim="Вернуть значение" if new_task else "Посчитать записи",
+        evidence="Функция identity" if new_task else "Таблица orders",
+        finding_kind="requirement",
+        required_python_signatures=("def identity(value):",) if new_task else (),
+        constraints=(),
+    )
+    python_answer = """Принять значение и вернуть его без изменения.
+
+```python
+def identity(value):
+    # Принять исходное значение.
+    return value
+    # Вернуть значение без изменения.
+```"""
+    replies = iter([first_observation, _count_answer(), next_observation,
+                    python_answer if new_task else _count_answer()])
+
+    async def complete(*args, **kwargs):
+        return next(replies)
+
+    async def request(image, previous=None):
+        return await run_screen_task_pipeline(
+            previous_images=(), current_image=image, latest_correction="Реши текущее задание.",
+            context="", prior_solution_summary=None, task_action="continue" if previous else "new",
+            task_state=previous, provider="openai", model="test/no-network", max_tokens=1200,
+            reasoning=None, now_ms=2000 if previous else 1000, complete=complete,
+        )
+
+    previous = await request(first_image)
+    result = await request(next_image, previous.serialized_task_state)
+    state = deserialize_screen_task_state(result.serialized_task_state)
+    if new_task:
+        assert "def identity(value):" in result.answer
+        assert state.requirements.code_language == ScreenCodeLanguage.PYTHON
+        assert state.requirements.required_sql_identifiers == ()
+        assert state.requirements.expected_sql_statement_kind is None
+        assert state.requirements.public_contract == ()
+        assert state.requirements.constraints == ()
+        assert len(state.frames) == 1
+        assert "orders" not in result.serialized_task_state
+        assert state.ttl.created_at_ms == 2000
+    else:
+        assert state.requirements.code_language == ScreenCodeLanguage.SQL
+        assert state.requirements.required_sql_identifiers == ("count",)
+        assert state.requirements.public_contract == ("Вернуть поле count",)
+        assert state.requirements.constraints == ("Использовать только orders",)
+        assert len(state.frames) == 2
+        assert state.ttl.created_at_ms == 1000
 
 
 @pytest.mark.asyncio

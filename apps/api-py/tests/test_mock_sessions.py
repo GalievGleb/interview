@@ -31,6 +31,34 @@ def test_upsert_is_idempotent_update(client):
     assert listed[0]["updatedAt"] == 2000
 
 
+def test_stale_upsert_does_not_overwrite_newer_revision(client):
+    client.put(
+        "/mock-sessions/race",
+        json={"id": "race", "updatedAt": 20, "payload": {"answer": "new"}},
+    )
+    client.put(
+        "/mock-sessions/race",
+        json={"id": "race", "updatedAt": 10, "payload": {"answer": "old"}},
+    )
+
+    listed = client.get("/mock-sessions").json()["sessions"]
+    assert listed[0]["updatedAt"] == 20
+    assert listed[0]["payload"]["answer"] == "new"
+
+
+def test_same_revision_remains_last_write_compatible(client):
+    first = _payload("same", updated=20)
+    first["payload"]["answer"] = "first"
+    second = _payload("same", updated=20)
+    second["payload"]["answer"] = "second"
+
+    client.put("/mock-sessions/same", json=first)
+    client.put("/mock-sessions/same", json=second)
+
+    listed = client.get("/mock-sessions").json()["sessions"]
+    assert listed[0]["payload"]["answer"] == "second"
+
+
 def test_list_sorted_by_started_desc(client):
     client.put("/mock-sessions/old", json=_payload("old", started=100))
     client.put("/mock-sessions/new", json=_payload("new", started=200))

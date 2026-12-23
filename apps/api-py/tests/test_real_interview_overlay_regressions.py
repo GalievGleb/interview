@@ -25,6 +25,8 @@ SCENARIOS_PATH = (
     Path(__file__).resolve().parents[3] / "tests" / "real-interview-overlay" / "scenarios.json"
 )
 
+pytestmark = pytest.mark.usefixtures("signed_account")
+
 
 @pytest.fixture(autouse=True)
 def _alpha_build_channel(monkeypatch) -> None:
@@ -1044,6 +1046,7 @@ def wrong(value):
             ),
             invalid,
             invalid,
+            invalid,  # The bounded fresh retry must also fail its public contract.
         ]
     )
 

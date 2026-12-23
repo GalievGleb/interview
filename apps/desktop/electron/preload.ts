@@ -34,6 +34,14 @@ const candidateFollowUpSignal = new QueuedRendererSignal(
 );
 
 const api = {
+  ...(process.platform === 'win32' && process.argv.includes('--skillcue-alpha-browser-task') ? {
+    browserTask: {
+      status: () => ipcRenderer.invoke('browser-task:status'),
+      openExtensionFolder: () => ipcRenderer.invoke('browser-task:open-folder'),
+      disconnect: () => ipcRenderer.invoke('browser-task:disconnect'),
+      cancelCapture: () => ipcRenderer.invoke('browser-task:cancel-capture'),
+    },
+  } : {}),
   platform: process.platform as 'darwin' | 'win32' | 'linux',
   getApiUrl: () => ipcRenderer.invoke('app:getApiUrl'),
   getApiToken: () => ipcRenderer.invoke('app:getApiToken'),
@@ -58,6 +66,7 @@ const api = {
   account: {
     getState: () => ipcRenderer.invoke('account:get-state'),
     refresh: () => ipcRenderer.invoke('account:refresh'),
+    importLicense: (key: string) => ipcRenderer.invoke('account:import-license', key),
     googleLogin: () => ipcRenderer.invoke('account:google-login'),
     register: (email: string, password: string) => ipcRenderer.invoke('account:register', email, password),
     verifyEmail: (email: string, code: string) => ipcRenderer.invoke('account:verify-email', email, code),
@@ -81,6 +90,8 @@ const api = {
     keys: () => ipcRenderer.invoke('backup:keys'),
     export: (rendererStorage: Record<string, string>) => ipcRenderer.invoke('backup:export', rendererStorage),
     preview: () => ipcRenderer.invoke('backup:preview'),
+    prepare: (token: string) => ipcRenderer.invoke('backup:prepare', token),
+    cancel: (token: string) => ipcRenderer.invoke('backup:cancel', token),
     apply: (token: string, rendererStorage: Record<string, string>) =>
       ipcRenderer.invoke('backup:apply', token, rendererStorage),
     restart: () => ipcRenderer.invoke('backup:restart'),
@@ -222,6 +233,9 @@ const api = {
     hide: () => ipcRenderer.invoke('overlay:hide'),
     openApp: () => ipcRenderer.invoke('overlay:openApp'),
     captureScreen: () => ipcRenderer.invoke('overlay:captureScreen'),
+    ...(process.platform === 'win32' ? {
+      captureScreenDetailed: () => ipcRenderer.invoke('overlay:captureScreenDetailed'),
+    } : {}),
     openSettings: (section?: string) => ipcRenderer.invoke('overlay:openSettings', section),
     openSessionAnalysis: (sessionId: string) =>
       ipcRenderer.invoke('overlay:openSessionAnalysis', sessionId),

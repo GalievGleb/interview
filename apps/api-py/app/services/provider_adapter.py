@@ -3,6 +3,7 @@ import contextvars
 import json
 import logging
 import os
+import re
 import uuid
 from collections.abc import AsyncGenerator, Mapping
 from typing import Literal
@@ -505,14 +506,32 @@ def is_thinking_model(model_id: str) -> bool:
     return any(m in low for m in THINKING_MODEL_MARKERS)
 
 
+def _is_supported_deepseek_flash(model_id: str) -> bool:
+    # Explicit snapshots only: unknown preview variants need their own validation.
+    return model_id.lower() in {
+        "deepseek/deepseek-v4.1-flash",
+        "deepseek/deepseek-v4.1-flash-1017",
+    }
+
+
 def live_stream_options(model_id: str) -> tuple[int, dict | None]:
     """max_tokens и reasoning для live — thinking-модели жрут лимит на скрытый reasoning."""
     low = model_id.lower()
+    if _is_supported_deepseek_flash(model_id):
+        return 750, {"enabled": False, "exclude": True}
     if any(marker in low for marker in LIVE_REASONING_DISABLED_MARKERS):
         return 750, {"effort": "none", "exclude": True}
     if is_thinking_model(model_id):
         return 1800, {"effort": "minimal", "exclude": True}
     return 750, None
+
+
+def live_code_stream_options(model_id: str) -> tuple[int, dict | None]:
+    """Bound reasoning for complete live code while preserving ordinary speech."""
+    if _is_supported_deepseek_flash(model_id):
+        return 3200, {"effort": "low", "exclude": True}
+    tokens, reasoning = live_stream_options(model_id)
+    return max(3200, tokens), reasoning
 
 
 def vacancy_eval_options(model_id: str) -> tuple[int, dict | None]:
@@ -537,7 +556,7 @@ def screen_stream_options(model_id: str) -> tuple[int, dict | None]:
     code. Unlike continuous voice answers, the user can tolerate a little
     reasoning time here while reading the task.
     """
-    if model_id.lower() == "deepseek/deepseek-v4.1-flash":
+    if _is_supported_deepseek_flash(model_id):
         # Reason through the solution; the typed extractor independently
         # disables thinking to protect its smaller OCR budget.
         return 4200, {"effort": "medium", "exclude": True}
@@ -761,7 +780,12 @@ async def stream_chat(
     model = model or settings.default_model
     model = _model_for_provider(provider, model)
     if live_fast:
-        max_tokens, live_reasoning = live_stream_options(model)
+        live_tokens, live_reasoning = (
+            live_code_stream_options(model) if require_complete else live_stream_options(model)
+        )
+        # A complete code deliverable may exceed the short spoken-answer cap.
+        # Keep normal theory budgets unchanged; callers opt in explicitly.
+        max_tokens = max(max_tokens, live_tokens) if require_complete else live_tokens
         if reasoning is None:
             reasoning = live_reasoning
     payload: dict = {
@@ -803,6 +827,12 @@ async def stream_chat(
                 raise exc.cause from exc
             await asyncio.sleep(_backoff(attempt))
             continue
+
+
+def normalize_json_completion(content: str) -> str:
+    """Remove only a complete outer JSON fence, without repairing its contents."""
+    match = re.fullmatch(r"```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```[ \t]*", content.strip(), re.IGNORECASE)
+    return match.group(1).strip() if match else content
 
 
 async def complete(
@@ -853,7 +883,15 @@ async def complete(
     data = resp.json()
     if isinstance(data.get("usage"), dict):
         _last_usage.set(data["usage"])
-    return data["choices"][0]["message"]["content"]
+    choices = data.get("choices")
+    choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+    message = choice.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if choice.get("finish_reason") in {"length", "max_tokens"} or not isinstance(content, str) or not content.strip():
+        # Reasoning-only/null replies are not text and truncated JSON/code is
+        # not a completed result. Never let them reach .strip()/typed parsing.
+        raise AppError("Модель не вернула полный ответ.", 502, "incomplete_response")
+    return normalize_json_completion(content) if response_format else content
 
 
 async def embed(texts: list[str], provider: str | None = None) -> list[list[float]]:

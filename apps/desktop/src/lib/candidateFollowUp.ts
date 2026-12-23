@@ -5,6 +5,7 @@ export interface CandidateFollowUpInput {
 }
 
 export interface CandidateFollowUpRequest {
+  contentSensitive?: boolean;
   prompt: string;
   displayQuestion: string;
   taskRootQuestion: string;
@@ -18,6 +19,7 @@ export interface CandidateFollowUpContext {
 }
 
 export interface ActiveScreenTaskContext {
+  contentSensitive?: boolean;
   rootQuestion: string;
   currentQuestion: string;
   latestAnswer: string;
@@ -31,6 +33,7 @@ export interface CandidateTaskBase extends ActiveScreenTaskContext {
 }
 
 interface CompletedLiveAnswer {
+  contentSensitive?: boolean;
   question: string;
   spoken: string;
   ts: number;
@@ -64,6 +67,7 @@ export class ActiveScreenTaskContextMemory {
     question: string;
     answer: string;
     continuesPrevious: boolean;
+    contentSensitive?: boolean;
   }): ActiveScreenTaskContext | null {
     const question = boundedHead(input.question, MAX_QUESTION_CHARS);
     const latestAnswer = bounded(input.answer, MAX_ANSWER_CHARS);
@@ -72,6 +76,8 @@ export class ActiveScreenTaskContextMemory {
       ? this.current.rootQuestion
       : question;
     this.current = {
+      ...(input.contentSensitive || (input.continuesPrevious && this.current?.contentSensitive)
+        ? { contentSensitive: true } : {}),
       rootQuestion: boundedHead(rootQuestion, MAX_QUESTION_CHARS),
       currentQuestion: question,
       latestAnswer,
@@ -81,6 +87,7 @@ export class ActiveScreenTaskContextMemory {
   }
 
   publishCandidateResult(input: {
+    contentSensitive?: boolean;
     rootQuestion: string;
     currentQuestion: string;
     answer: string;
@@ -90,6 +97,7 @@ export class ActiveScreenTaskContextMemory {
     const latestAnswer = bounded(input.answer, MAX_ANSWER_CHARS);
     if (!rootQuestion || !currentQuestion || !latestAnswer) return this.snapshot();
     this.current = {
+      ...(input.contentSensitive || this.current?.contentSensitive ? { contentSensitive: true } : {}),
       rootQuestion,
       currentQuestion,
       latestAnswer,
@@ -111,6 +119,7 @@ export class ActiveScreenTaskContextMemory {
     }
     if (!previous?.question.trim() || !previous.spoken.trim()) return null;
     return {
+      ...(previous.contentSensitive ? { contentSensitive: true } : {}),
       rootQuestion: boundedHead(previous.question, MAX_QUESTION_CHARS),
       currentQuestion: boundedHead(previous.question, MAX_QUESTION_CHARS),
       latestAnswer: bounded(previous.spoken, MAX_ANSWER_CHARS),
@@ -131,6 +140,7 @@ export class ActiveScreenTaskContextMemory {
   }
 
   settleCandidateStream(input: {
+    contentSensitive?: boolean;
     completed: boolean;
     rootQuestion: string;
     currentQuestion: string;
@@ -233,6 +243,7 @@ export class CandidateFollowUpGenerationOwner {
     });
     return {
       ...request,
+      ...(context.contentSensitive ? { contentSensitive: true } : {}),
       taskRootQuestion: context.rootQuestion,
       contextSource: context.source,
     };

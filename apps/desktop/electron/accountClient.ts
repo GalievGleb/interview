@@ -48,6 +48,11 @@ export function resolveAccountApiUrl(
 export class AccountClient {
   private readonly fetchImpl: typeof fetch;
   private accessToken: string | null = null;
+  private generation = 0;
+  private entitlementRevision = 0;
+  private restoring: { generation: number; promise: Promise<PublicAccountState> } | null = null;
+  private syncingLicense: { generation: number; promise: Promise<boolean> } | null = null;
+  private licenseWrites: Promise<void> = Promise.resolve();
   private state: PublicAccountState = {
     available: true,
     authenticated: false,
@@ -73,27 +78,27 @@ export class AccountClient {
   }
 
   async verifyEmail(email: string, code: string): Promise<PublicAccountState> {
-    return this.consumeAuth(await this.post('/auth/verify-email', {
+    return this.authenticate('/auth/verify-email', {
       email, code,
       deviceId: this.options.installationId,
       deviceName: this.options.deviceName,
-    }));
+    });
   }
 
   async login(email: string, password: string): Promise<PublicAccountState> {
-    return this.consumeAuth(await this.post('/auth/login', {
+    return this.authenticate('/auth/login', {
       email, password,
       deviceId: this.options.installationId,
       deviceName: this.options.deviceName,
-    }));
+    });
   }
 
   async loginWithGoogle(idToken: string): Promise<PublicAccountState> {
-    return this.consumeAuth(await this.post('/auth/google', {
+    return this.authenticate('/auth/google', {
       idToken,
       deviceId: this.options.installationId,
       deviceName: this.options.deviceName,
-    }));
+    });
   }
 
   requestVerification(email: string): Promise<{ accepted: true }> {
@@ -109,17 +114,36 @@ export class AccountClient {
   }
 
   async restore(): Promise<PublicAccountState> {
+    const generation = this.generation;
+    await this.restoreSession();
+    if (generation === this.generation) await this.trySyncManagedLicense();
+    return this.getState();
+  }
+
+  // Refresh credentials independently of entitlement sync: a license request may
+  // itself need a token refresh, so it must never await its own synchronization.
+  private restoreSession(): Promise<PublicAccountState> {
+    const generation = this.generation;
+    if (this.restoring?.generation === generation) return this.restoring.promise;
+    const promise = this.performRestore(generation).finally(() => {
+      if (this.restoring?.promise === promise) this.restoring = null;
+    });
+    this.restoring = { generation, promise };
+    return promise;
+  }
+
+  private async performRestore(generation: number): Promise<PublicAccountState> {
     const refreshToken = this.options.loadRefreshToken();
     if (!refreshToken) {
-      this.setSignedOut(null);
-      await this.trySyncManagedLicense();
-      return this.getState();
+      return this.setSignedOut(null);
     }
     try {
-      return this.consumeAuth(await this.post('/auth/refresh', { refreshToken }));
+      return this.consumeAuth(await this.post('/auth/refresh', { refreshToken }), generation);
     } catch (error) {
+      if (generation !== this.generation) return this.getState();
       if (error instanceof AccountApiError && error.status === 401) {
         this.options.clearRefreshToken();
+        this.generation += 1;
         this.setSignedOut(null);
         await this.trySyncManagedLicense();
         return this.getState();
@@ -133,11 +157,74 @@ export class AccountClient {
     return this.authorized<DeviceInfo[]>('/auth/devices');
   }
 
+  async importLicense(rawKey: string): Promise<PublicAccountState> {
+    const generation = this.generation;
+    const user = this.state.user;
+    if (!this.state.authenticated || !user) throw new AccountApiError(401, 'ACCOUNT_AUTH_REQUIRED');
+    const key = rawKey.trim();
+    // Identity preflight only. The account server verifies the issuer signature.
+    let email: unknown;
+    let requestedPlan: unknown;
+    try {
+      if (key.length > 4096 || !/^SKILLCUE-[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/u.test(key)) throw new Error();
+      const payload = JSON.parse(Buffer.from(key.slice(9).split('.')[0], 'base64url').toString('utf8'));
+      email = payload.email;
+      requestedPlan = payload.plan;
+      if (typeof email !== 'string') throw new Error();
+    } catch {
+      throw new AccountApiError(400, 'INVALID_ISSUED_LICENSE');
+    }
+    if ((email as string).trim().toLowerCase() !== user.email.trim().toLowerCase()) {
+      throw new AccountApiError(400, 'LICENSE_ACCOUNT_MISMATCH');
+    }
+    this.entitlementRevision += 1;
+    const assertSession = () => {
+      if (generation !== this.generation || !this.state.authenticated || this.state.user?.id !== user.id) {
+        throw new AccountApiError(401, 'ACCOUNT_SESSION_CHANGED');
+      }
+    };
+    const registration = await this.authorized<{ registered: boolean }>('/subscriptions/issued-license', {
+      method: 'POST', body: JSON.stringify({ key }),
+    });
+    assertSession();
+    if (registration?.registered !== true) throw new AccountApiError(502, 'LICENSE_REGISTRATION_FAILED');
+    // Drain an older Trial refresh before requesting the post-registration key.
+    if (this.syncingLicense) await this.syncingLicense.promise;
+    assertSession();
+    const subscription = await this.authorized<SubscriptionInfo>('/subscriptions/me');
+    assertSession();
+    if (subscription?.status !== 'ACTIVE' || !['BASIC', 'PRO'].includes(subscription.plan ?? '')
+      || (requestedPlan === 'max' && subscription.plan !== 'PRO')) {
+      throw new AccountApiError(409, 'LICENSE_PAID_ENTITLEMENT_REQUIRED');
+    }
+    const entitlement = await this.authorized<ManagedLicenseResponse>('/subscriptions/license');
+    assertSession();
+    if (!entitlement?.active || !entitlement.key || !this.options.installManagedLicense) {
+      throw new AccountApiError(503, 'ACCOUNT_LICENSE_SYNC_FAILED');
+    }
+    try {
+      const payload = JSON.parse(Buffer.from(entitlement.key.slice(9).split('.')[0], 'base64url').toString('utf8'));
+      if (payload.source !== 'account' || payload.account_id !== user.id
+        || typeof payload.email !== 'string' || payload.email.trim().toLowerCase() !== user.email.trim().toLowerCase()
+        || payload.plan !== (subscription.plan === 'PRO' ? 'max' : 'basic')) throw new Error();
+    } catch {
+      throw new AccountApiError(503, 'ACCOUNT_LICENSE_SYNC_FAILED');
+    }
+    await this.writeManagedLicense(entitlement.key, generation);
+    assertSession();
+    this.entitlementRevision += 1;
+    this.state = { ...this.state, subscription, error: null };
+    return this.getState();
+  }
+
   async refreshAccount(): Promise<PublicAccountState> {
+    const generation = this.generation;
+    const entitlementRevision = this.entitlementRevision;
     const [user, subscription] = await Promise.all([
       this.authorized<UserProfile>('/users/me'),
       this.authorized<SubscriptionInfo>('/subscriptions/me'),
     ]);
+    if (generation !== this.generation || entitlementRevision !== this.entitlementRevision) return this.getState();
     this.state = {
       available: true,
       authenticated: true,
@@ -149,20 +236,44 @@ export class AccountClient {
     return this.getState();
   }
 
-  async syncManagedLicense(): Promise<boolean> {
+  syncManagedLicense(): Promise<boolean> {
+    const generation = this.generation;
+    if (this.syncingLicense?.generation === generation) return this.syncingLicense.promise;
+    const promise = this.performLicenseSync(generation).finally(() => {
+      if (this.syncingLicense?.promise === promise) this.syncingLicense = null;
+    });
+    this.syncingLicense = { generation, promise };
+    return promise;
+  }
+
+  private async performLicenseSync(generation: number): Promise<boolean> {
+    if (!this.accessToken && this.options.loadRefreshToken()) await this.restoreSession();
+    if (generation !== this.generation) return false;
     if (!this.accessToken) {
-      if (!this.options.loadRefreshToken()) await this.options.clearManagedLicense?.();
+      if (!this.options.loadRefreshToken()) await this.writeManagedLicense(null, generation);
+      else throw new AccountApiError(503, 'ACCOUNT_REFRESH_UNAVAILABLE');
       return false;
     }
     const entitlement = await this.authorized<ManagedLicenseResponse>(
-      '/subscriptions/license', {}, false,
+      '/subscriptions/license',
     );
+    if (generation !== this.generation) return false;
     if (entitlement.active && entitlement.key) {
-      await this.options.installManagedLicense?.(entitlement.key);
-      return true;
+      await this.writeManagedLicense(entitlement.key, generation);
+      return generation === this.generation;
     }
-    await this.options.clearManagedLicense?.();
+    await this.writeManagedLicense(null, generation);
     return false;
+  }
+
+  private writeManagedLicense(key: string | null, generation: number): Promise<void> {
+    const write = this.licenseWrites.catch(() => undefined).then(async () => {
+      if (generation !== this.generation) return;
+      if (key) await this.options.installManagedLicense?.(key);
+      else await this.options.clearManagedLicense?.();
+    });
+    this.licenseWrites = write;
+    return write;
   }
 
   async revokeDevice(sessionId: string): Promise<{ revoked: true }> {
@@ -190,17 +301,36 @@ export class AccountClient {
   }
 
   async logout(): Promise<PublicAccountState> {
-    try {
-      if (this.accessToken) await this.authorized('/auth/logout', { method: 'POST' }, false);
-    } finally {
-      this.options.clearRefreshToken();
-      this.accessToken = null;
-      await this.options.clearManagedLicense?.();
-    }
-    return this.setSignedOut(null);
+    const accessToken = this.accessToken;
+    const generation = ++this.generation;
+    this.options.clearRefreshToken();
+    this.setSignedOut(null);
+    // Queue cleanup immediately, behind any already running local installation.
+    // A remote timeout must not leave the UI or local entitlement signed in.
+    await Promise.all([
+      this.writeManagedLicense(null, generation).catch(() => {
+        if (generation === this.generation) this.state.error = 'ACCOUNT_LICENSE_CLEAR_FAILED';
+      }),
+      (accessToken ? this.request('/auth/logout', {
+        method: 'POST', headers: { Authorization: `Bearer ${accessToken}` },
+      }) : Promise.resolve()).catch(() => {
+        // Credentials are already removed locally. A disconnected device cannot
+        // revoke the server session until online; never restore it as a result.
+        if (generation === this.generation && !this.state.error) this.state.error = 'ACCOUNT_LOGOUT_REMOTE_FAILED';
+      }),
+    ]);
+    return this.getState();
   }
 
-  private async consumeAuth(response: AuthResponse): Promise<PublicAccountState> {
+  private async authenticate(path: string, body: unknown): Promise<PublicAccountState> {
+    const generation = ++this.generation;
+    this.consumeAuth(await this.post<AuthResponse>(path, body), generation);
+    if (generation === this.generation) await this.trySyncManagedLicense();
+    return this.getState();
+  }
+
+  private consumeAuth(response: AuthResponse, generation: number): PublicAccountState {
+    if (generation !== this.generation) return this.getState();
     if (!response?.tokens?.accessToken || !response.tokens.refreshToken || !response.user) {
       throw new Error('ACCOUNT_RESPONSE_INVALID');
     }
@@ -213,7 +343,6 @@ export class AccountClient {
       subscription: response.subscription,
       error: null,
     };
-    await this.trySyncManagedLicense();
     return this.getState();
   }
 
@@ -239,20 +368,32 @@ export class AccountClient {
   }
 
   private async authorized<T>(path: string, init: RequestInit = {}, retry = true): Promise<T> {
+    const generation = this.generation;
     if (!this.accessToken) {
-      const restored = await this.restore();
+      const restored = await this.restoreSession();
       if (!restored.authenticated) throw new AccountApiError(401, 'ACCOUNT_AUTH_REQUIRED');
     }
+    if (generation !== this.generation) throw new AccountApiError(401, 'ACCOUNT_SESSION_CHANGED');
+    const accessToken = this.accessToken;
     try {
-      return await this.request<T>(path, {
+      const result = await this.request<T>(path, {
         ...init,
-        headers: { ...headersObject(init.headers), Authorization: `Bearer ${this.accessToken}` },
+        headers: { ...headersObject(init.headers), Authorization: `Bearer ${accessToken}` },
       });
+      if (generation !== this.generation) throw new AccountApiError(401, 'ACCOUNT_SESSION_CHANGED');
+      return result;
     } catch (error) {
+      if (generation !== this.generation) throw new AccountApiError(401, 'ACCOUNT_SESSION_CHANGED');
       if (retry && error instanceof AccountApiError && error.status === 401) {
-        this.accessToken = null;
-        const restored = await this.restore();
-        if (restored.authenticated) return this.authorized<T>(path, init, false);
+        // An old 401 may arrive after another request has already rotated the
+        // credentials. Reuse that token rather than rotating/clearing it again.
+        if (this.accessToken === accessToken) {
+          this.accessToken = null;
+          await this.restoreSession();
+        } else if (!this.accessToken) {
+          await this.restoreSession();
+        }
+        if (generation === this.generation && this.accessToken) return this.authorized<T>(path, init, false);
       }
       throw error;
     }

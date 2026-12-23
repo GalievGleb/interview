@@ -16,14 +16,8 @@ function gitShortSha() {
   }
 }
 
-function nextPatchVersion(version) {
-  const match = /^(\d+)\.(\d+)\.(\d+)/u.exec(version);
-  if (!match) throw new Error(`Unsupported SkillCue version: ${version}`);
-  return `${match[1]}.${match[2]}.${Number(match[3]) + 1}`;
-}
-
 const base = packageJson.build;
-const alphaVersion = `${nextPatchVersion(packageJson.version)}-alpha.g${gitShortSha()}`;
+const alphaVersion = `${packageJson.version}-alpha.g${gitShortSha()}`;
 const googleOAuthMetadata = loadGoogleOAuthMetadata();
 if (!googleOAuthMetadata.googleOAuthClientId || !googleOAuthMetadata.googleOAuthClientSecret) {
   throw new Error('Alpha requires complete Desktop OAuth config (.google_oauth_client.json or SKILLCUE_GOOGLE_OAUTH_CONFIG)');
@@ -43,6 +37,7 @@ module.exports = {
   },
   extraResources: [
     ...(base.extraResources ?? []),
+    { from: '../../extensions/skillcue-chrome', to: 'skillcue-chrome', filter: ['**/*'] },
     {
       from: '../../tests/stt-benchmark/cases.json',
       to: 'tests/stt-benchmark/cases.json',

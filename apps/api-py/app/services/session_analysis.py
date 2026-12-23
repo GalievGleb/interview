@@ -256,10 +256,12 @@ def _record_usage(
     provider: str,
     prompt: str,
     completion: str,
+    user_id: str | None,
 ) -> None:
     usage = provider_adapter.pop_last_usage() or {}
     db.add(
         ApiUsage(
+            user_id=user_id,
             provider=provider,
             kind="session_analysis",
             tokens_in=int(usage.get("prompt_tokens") or 0) or max(1, len(prompt) // 4),
@@ -296,6 +298,7 @@ async def analyze_session(
     session: InterviewSession,
     language: str,
 ) -> SessionAssessmentPayload:
+    usage_user_id = quota.capture_usage_account_id(db)
     transcript, roles_ambiguous = _transcript_context(session)
     schema = json.dumps(SessionAssessmentPayload.model_json_schema(), ensure_ascii=False)
     provider, model = _resolve_deep_model()
@@ -355,7 +358,7 @@ Do not award a skill based on an interviewer statement or on an unanswered quest
         max_tokens=2400,
         temperature=0.2,
     )
-    _record_usage(db, provider, prompt, raw)
+    _record_usage(db, provider, prompt, raw, usage_user_id)
     try:
         return _finalize_analysis(_validate_analysis(raw), language, roles_ambiguous)
     except (ValidationError, ValueError) as first_error:
@@ -392,7 +395,7 @@ never substitute a generated or ideal answer into candidateAnswer.
             max_tokens=2400,
             temperature=0,
         )
-        _record_usage(db, provider, repair_prompt, repaired)
+        _record_usage(db, provider, repair_prompt, repaired, usage_user_id)
         try:
             return _finalize_analysis(_validate_analysis(repaired), language, roles_ambiguous)
         except (ValidationError, ValueError) as repair_error:

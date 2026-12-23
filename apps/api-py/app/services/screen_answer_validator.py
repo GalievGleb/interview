@@ -9,11 +9,26 @@ from __future__ import annotations
 
 import ast
 import io
+import keyword
 import re
 import tokenize
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Literal, TypeAlias
+
+from app.services.python_screen_profiles import (
+    has_disallowed_dependency_import,
+    has_forbidden_profile_operation,
+    has_imported_target_call,
+    has_invalid_pydantic_constructor_kwargs,
+    has_invalid_pydantic_field_api,
+    has_profile_target,
+    has_unbound_framework_reference,
+    normalize_profile_literal,
+    profile_calls,
+    profile_literals,
+    profile_nodes,
+)
 
 MAX_ANSWER_CHARS = 65_536
 MAX_REQUIREMENTS = 64
@@ -34,9 +49,13 @@ class ScreenAnswerIssueCode(StrEnum):
     CODE_FENCE_LANGUAGE_MISMATCH = "code_fence_language_mismatch"
     CODE_FENCE_TRAILING_CONTENT = "code_fence_trailing_content"
     PYTHON_SYNTAX_INVALID = "python_syntax_invalid"
+    PYTHON_BINDING_MISSING = "python_binding_missing"
     PYTHON_PROFILE_UNSUPPORTED = "python_profile_unsupported"
     PYTHON_TARGET_REQUIRED = "python_target_required"
     PYTHON_FORBIDDEN_OPERATION = "python_forbidden_operation"
+    PYTHON_FRAMEWORK_API_INVALID = "python_framework_api_invalid"
+    PYTHON_DEPENDENCY_NOT_ALLOWED = "python_dependency_not_allowed"
+    PYTHON_DUPLICATE_KEYWORD_ARGUMENT = "python_duplicate_keyword_argument"
     PYTHON_TOP_LEVEL_SCAFFOLDING = "python_top_level_scaffolding"
     SQL_LEX_INVALID = "sql_lex_invalid"
     SQL_SYNTAX_INVALID = "sql_syntax_invalid"
@@ -94,6 +113,8 @@ class ScreenAnswerValidationInput:
     expected_sql_statement_kind: Literal["select", "insert", "update", "delete"] | None = None
     required_sql_identifiers: tuple[str, ...] = ()
     required_sql_clauses: tuple[str, ...] = ()
+    required_python_imported_calls: tuple[str, ...] = ()
+    allowed_python_dependencies: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -395,6 +416,13 @@ def _collection_is_bounded(values: tuple[str, ...]) -> bool:
 
 
 def _input_is_bounded(data: ScreenAnswerValidationInput) -> bool:
+    if data.allowed_python_dependencies is not None and isinstance(data.allowed_python_dependencies, tuple):
+        if (len(data.allowed_python_dependencies) > MAX_COLLECTION_ITEMS
+                or sum(len(value) for value in data.allowed_python_dependencies
+                       if isinstance(value, str)) > MAX_FRAGMENT_CHARS):
+            return False
+    if not isinstance(data.required_python_imported_calls, tuple):
+        return False
     if not isinstance(data.answer, str) or len(data.answer) > MAX_ANSWER_CHARS:
         return False
     if data.visible_public_signature is not None and (
@@ -408,6 +436,7 @@ def _input_is_bounded(data: ScreenAnswerValidationInput) -> bool:
         data.trusted_sql_receivers,
         data.required_sql_identifiers,
         data.required_sql_clauses,
+        data.required_python_imported_calls,
     )
     if any(not _collection_is_bounded(values) for values in collections):
         return False
@@ -432,6 +461,14 @@ def _input_is_bounded(data: ScreenAnswerValidationInput) -> bool:
 
 
 def _input_is_valid(data: ScreenAnswerValidationInput) -> bool:
+    policy = data.allowed_python_dependencies
+    if policy is not None and (
+        not isinstance(policy, tuple)
+        or any(not isinstance(root, str) or not re.fullmatch(r"[a-z_][a-z0-9_]*", root)
+               or keyword.iskeyword(root) for root in policy)
+        or len(set(policy)) != len(policy)
+    ):
+        return False
     stable_ids = [requirement.stable_id for requirement in data.stable_requirements]
     identifier_collections = (data.required_sql_bound_ids, data.trusted_sql_receivers)
     stable_evidence = (
@@ -446,6 +483,17 @@ def _input_is_valid(data: ScreenAnswerValidationInput) -> bool:
     )
     return (
         data.code_language in {"python", "sql"}
+        and (
+            not data.required_python_imported_calls
+            or (data.code_language == "python" and data.python_shape == "pytest")
+        )
+        and all(
+            "." in target and all(
+                part.isidentifier() and not keyword.iskeyword(part) for part in target.split(".")
+            )
+            for target in data.required_python_imported_calls
+        )
+        and len(data.required_python_imported_calls) == len(set(data.required_python_imported_calls))
         and data.python_shape in {"function", "script", "class", "pytest"}
         and (
             data.expected_sql_statement_kind is None
@@ -2454,6 +2502,76 @@ def _validate_sql_answer(
     return _result(issues, covered=covered, missing=missing)
 
 
+def _validate_python_module_profile(
+    data: ScreenAnswerValidationInput, *, intro: str, code: str,
+) -> ScreenAnswerValidationResult:
+    try:
+        tree = ast.parse(code, mode="exec")
+    except (SyntaxError, ValueError, MemoryError, RecursionError):
+        return _result([ScreenAnswerIssue(ScreenAnswerIssueCode.PYTHON_SYNTAX_INVALID)])
+    issues: list[ScreenAnswerIssue] = []
+    # These profiles do not have the strict function profile's SQL dataflow proof.
+    if (
+        data.required_sql_bound_ids or data.required_sql_identifiers or data.required_sql_clauses
+        or data.expected_sql_statement_kind is not None or _execute_calls(tree)
+        or any(requirement.sql_clauses or requirement.identifiers for requirement in data.stable_requirements)
+    ):
+        issues.append(ScreenAnswerIssue(ScreenAnswerIssueCode.PYTHON_PROFILE_UNSUPPORTED))
+    if not has_profile_target(tree, data.python_shape):
+        issues.append(ScreenAnswerIssue(ScreenAnswerIssueCode.PYTHON_TARGET_REQUIRED))
+    if has_unbound_framework_reference(tree):
+        issues.append(ScreenAnswerIssue(ScreenAnswerIssueCode.PYTHON_BINDING_MISSING))
+    if has_forbidden_profile_operation(tree):
+        issues.append(ScreenAnswerIssue(ScreenAnswerIssueCode.PYTHON_FORBIDDEN_OPERATION))
+    if has_invalid_pydantic_field_api(tree):
+        issues.append(ScreenAnswerIssue(ScreenAnswerIssueCode.PYTHON_FRAMEWORK_API_INVALID))
+    if (data.python_shape == "class" and data.allowed_python_dependencies is not None
+            and has_disallowed_dependency_import(tree, data.allowed_python_dependencies)):
+        issues.append(ScreenAnswerIssue(ScreenAnswerIssueCode.PYTHON_DEPENDENCY_NOT_ALLOWED))
+    if data.python_shape == "class" and has_invalid_pydantic_constructor_kwargs(tree):
+        issues.append(ScreenAnswerIssue(ScreenAnswerIssueCode.PYTHON_DUPLICATE_KEYWORD_ARGUMENT))
+    nodes = tuple(profile_nodes(tree))
+    functions = tuple(node for node in nodes if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)))
+    calls = profile_calls(nodes)
+    for subject in data.required_python_imported_calls:
+        if has_imported_target_call(tree, subject):
+            # The scope-aware proof supplies canonical coverage even when
+            # separate local bindings reuse an alias in the flat collector.
+            calls = calls | {subject}
+        else:
+            calls = calls - {subject}
+            issues.append(ScreenAnswerIssue(ScreenAnswerIssueCode.PYTHON_TARGET_REQUIRED))
+    structural = _StructuralFacts(
+        function_signatures=frozenset(_canonical_signature(node) for node in functions),
+        python_calls=calls,
+        literals=profile_literals(nodes),
+    )
+    profile_requirements = tuple(
+        StableCoverageRequirement(
+            stable_id=requirement.stable_id,
+            function_signatures=requirement.function_signatures,
+            python_calls=requirement.python_calls,
+            literals=tuple(normalize_profile_literal(value) for value in requirement.literals),
+            identifiers=requirement.identifiers,
+            sql_clauses=requirement.sql_clauses,
+        )
+        for requirement in data.stable_requirements
+    )
+    covered, missing = _append_coverage_issues(issues, profile_requirements, structural)
+    expected = _parse_expected_function(data.visible_public_signature)
+    if data.visible_public_signature is not None and expected is None:
+        issues.append(ScreenAnswerIssue(ScreenAnswerIssueCode.INVALID_INPUT))
+    elif expected is not None and not any(_signature_matches(node, expected) for node in functions):
+        issues.append(ScreenAnswerIssue(ScreenAnswerIssueCode.PUBLIC_SIGNATURE_MISSING))
+    if any(normalize_profile_literal(literal) not in structural.literals for literal in data.visible_literals):
+        issues.append(ScreenAnswerIssue(ScreenAnswerIssueCode.VISIBLE_LITERAL_MISSING))
+    _append_language_issues(
+        issues, intro=intro, code=code, language="python",
+        require_intro=data.require_russian_intro, require_comments=data.require_russian_line_comments,
+    )
+    return _result(issues, covered=covered, missing=missing)
+
+
 def validate_screen_answer(data: ScreenAnswerValidationInput) -> ScreenAnswerValidationResult:
     """Validate one answer deterministically without running candidate code."""
     if not _input_is_bounded(data):
@@ -2466,6 +2584,8 @@ def validate_screen_answer(data: ScreenAnswerValidationInput) -> ScreenAnswerVal
     intro, code = fenced
     if data.code_language == "sql":
         return _validate_sql_answer(data, intro=intro, code=code)
+    if data.python_shape in {"class", "pytest"}:
+        return _validate_python_module_profile(data, intro=intro, code=code)
     if data.python_shape != "function":
         profile_issues = [ScreenAnswerIssue(ScreenAnswerIssueCode.PYTHON_PROFILE_UNSUPPORTED)]
         _append_language_issues(

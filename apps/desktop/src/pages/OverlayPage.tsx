@@ -42,6 +42,7 @@ import {
 import type { StagedScreenFrame } from '../lib/screenFrameMemory';
 import {
   STRUCTURED_SCREEN_ASSIST_ENABLED,
+  screenAnswerSensitive,
   type ScreenTaskAction,
   type ScreenTaskStateLease,
 } from '../lib/screenTaskStateMemory';
@@ -49,6 +50,7 @@ import {
   buildScreenTaskContinuityContext,
 } from '../lib/screenTaskContinuity';
 import { ScreenTaskRuntimeMemory } from '../lib/screenTaskRuntimeMemory';
+import { browserTaskNoticeKind, browserTaskPartialNotice, createRequestScreenCapture } from '../lib/screenCaptureBundle';
 import type {
   InterviewCalendarEvent,
   InterviewOutcome,
@@ -90,6 +92,8 @@ interface Exchange {
   request: string;
   text: string;
   streaming: boolean;
+  /** Screen request that owns this card, so cancellation cannot settle a newer exchange. */
+  screenRequestGeneration?: number;
   /** Отдельное состояние ошибки: частичный код не должен выглядеть завершённым. */
   issue?: string;
   /** Скриншот, который ушёл модели (для превью «Смотрел экран»). */
@@ -200,6 +204,7 @@ export default function OverlayPage() {
   const { hasStt, license, refreshLicense } = useApp();
   const {
     active,
+    starting,
     paused,
     lines,
     answerHistory,
@@ -379,8 +384,12 @@ export default function OverlayPage() {
   }, []);
 
   const cancelActiveScreenAssist = useCallback(() => {
+    const nativeCancel = window.electronAPI?.browserTask?.cancelCapture?.();
+    void nativeCancel?.catch(() => undefined);
     const activeScreen = activeScreenDiagnosticRef.current;
     if (!activeScreen && !screenRequestCoordinatorRef.current.isActive()) return;
+    const cancelledRequestGeneration =
+      activeScreen?.requestGeneration ?? screenAssistGenerationRef.current;
     const taskStateGeneration = activeScreenTaskStateGenerationRef.current;
     if (taskStateGeneration !== null) {
       screenTaskRuntimeRef.current.state.invalidatePending(taskStateGeneration);
@@ -390,6 +399,11 @@ export default function OverlayPage() {
     screenRequestCoordinatorRef.current.cancelActive();
     cancelRef.current = null;
     manualBusyRef.current = false;
+    setExchange((current) => (
+      current?.screenRequestGeneration === cancelledRequestGeneration && current.streaming
+        ? { ...current, streaming: false }
+        : current
+    ));
     if (activeScreen) screenAssistDiagnostics.cancel(activeScreen.id);
     activeScreenDiagnosticRef.current = null;
     screenAssistDiagnostics.registerActiveCancel(null);
@@ -460,7 +474,9 @@ export default function OverlayPage() {
       const screenTaskRuntime = screenTaskRuntimeRef.current;
       const requestGeneration = ++screenAssistGenerationRef.current;
       const diagnosticId = `${sessionId ?? 'local'}:${requestGeneration}:${crypto.randomUUID()}`;
-      const capture = window.electronAPI?.overlay.captureScreen;
+      const requestCapture = createRequestScreenCapture(
+        window.electronAPI, STRUCTURED_SCREEN_ASSIST_ENABLED, t('overlay.screenOnlyDesktop'),
+      );
       const request = customText || t('overlay.whatOnScreen');
       const displayRequest = trigger === 'visual_question'
         ? 'Снимок экрана сделан'
@@ -490,13 +506,28 @@ export default function OverlayPage() {
           ? screenTaskRuntime.state.beginRequest(taskAction)
           : undefined;
       const token = screenRequestCoordinatorRef.current.start<SseDoneMetadata>({
-        capture: () => capture?.() ?? Promise.reject(new Error(t('overlay.screenOnlyDesktop'))),
+        capture: requestCapture.capture,
         onCaptured: (capturedImage) => {
+          const browserNotice = browserTaskNoticeKind(requestCapture.result());
+          if (browserNotice === 'partial') {
+            setNotice(browserTaskPartialNotice(requestCapture.result()));
+          } else if (browserNotice === 'unavailable') {
+            setNotice(t('overlay.browserTaskUnavailable'));
+          } else if (requestCapture.result().detailStatus === 'unavailable') {
+            setNotice(t('overlay.screenDetailsUnavailable'));
+          }
           image = capturedImage;
           stagedFrame = screenTaskRuntime.frames.stage(capturedImage);
           previousImages = stagedFrame.previousFrames;
           screenAssistDiagnostics.captured(diagnosticId, image);
-          setExchange({ label: t('overlay.action.screen'), request: displayRequest, text: '', streaming: true, image });
+          setExchange({
+            label: t('overlay.action.screen'),
+            request: displayRequest,
+            text: '',
+            streaming: true,
+            screenRequestGeneration: requestGeneration,
+            image,
+          });
         },
         onChunk: (chunk) => {
           if (chunk.trim()) screenAssistDiagnostics.firstOutput(diagnosticId, chunk);
@@ -525,6 +556,8 @@ export default function OverlayPage() {
               ].filter(Boolean).join('\n\n') || undefined,
               mode,
               previousImages,
+              currentDetailImages: requestCapture.result().detailImages,
+              browserTaskDocument: requestCapture.result().browserTaskDocument,
               priorSolutionSummary: screenTaskRuntime.frames.priorSolutionSummary(),
               structuredScreen: STRUCTURED_SCREEN_ASSIST_ENABLED,
               taskState: structuredLease?.taskState,
@@ -577,6 +610,9 @@ export default function OverlayPage() {
           if (presentation.complete) {
             screenAssistDiagnostics.done(diagnosticId, {
               answer: terminalResult.answer,
+              answerSensitive: screenAnswerSensitive(
+                Boolean(requestCapture.result().browserTaskDocument), structuredLease,
+              ),
               model: terminalResult.meta?.model,
               modelSource: terminalResult.meta?.modelSource,
             });
@@ -586,6 +622,9 @@ export default function OverlayPage() {
             screenTaskRuntime.lastTask = { question: request, answer: terminalResult.answer.trim() };
             screenTaskRuntime.frames.setPriorSolutionSummary(terminalResult.answer);
             publishScreenTaskContext({
+              contentSensitive: screenAnswerSensitive(
+                Boolean(requestCapture.result().browserTaskDocument), structuredLease,
+              ),
               question: request,
               answer: terminalResult.answer,
               continuesPrevious: structuredLease
@@ -945,15 +984,14 @@ export default function OverlayPage() {
   );
 
   const stopSession = useCallback(() => {
-    if (!active) return;
     resetScreenTaskContext();
     const snapshot = lines.slice();
     const endedSessionId = sessionId;
     const linkedEvent = interviewContext;
-    void stop().then(() => {
-      if (snapshot.some((l) => l.isFinal)) openRecap(snapshot, endedSessionId, linkedEvent);
+    void stop().then((saved) => {
+      if (saved && snapshot.some((l) => l.isFinal)) openRecap(snapshot, endedSessionId, linkedEvent);
     }).finally(() => void refreshLicense());
-  }, [active, interviewContext, lines, sessionId, stop, openRecap, refreshLicense, resetScreenTaskContext]);
+  }, [interviewContext, lines, sessionId, stop, openRecap, refreshLicense, resetScreenTaskContext]);
 
   const analyzeRecap = useCallback(async () => {
     if (!recap?.sessionId) {
@@ -1023,7 +1061,8 @@ export default function OverlayPage() {
   };
 
   const toggleSession = () => {
-    if (!active) void startSession();
+    if (starting) stopSession();
+    else if (!active) void startSession();
     else if (paused) {
       resetScreenTaskContext();
       void resume();
@@ -1344,7 +1383,7 @@ export default function OverlayPage() {
           )}
         </button>
 
-        {active && (
+        {(active || starting || sessionId) && (
           <button
             type="button"
             className="ovl-finish overlay-no-drag rounded-lg bg-red-500/20 px-2 py-1 text-[11px] font-semibold text-red-200 hover:bg-red-500/30"
@@ -1520,11 +1559,12 @@ export default function OverlayPage() {
                             onClick={() => {
                               setSources(src);
                               setMenuOpen(false);
-                               if (active) {
+                               if (active || starting) {
                                  const linkedEvent = interviewContext;
                                  const linkedSessionId = sessionId ?? linkedEvent?.sessionId;
                                  resetScreenTaskContext();
-                                 void stop().then(async () => {
+                                 void stop().then(async (saved) => {
+                                  if (!saved) return;
                                   const restartedSessionId = await start(src, sttOptions, {
                                     sessionId: linkedSessionId,
                                     title: linkedEvent
@@ -1965,7 +2005,9 @@ export default function OverlayPage() {
             {notice && <p className="ovl-status">{notice}</p>}
             {sourceHealthWarning && (
               <div className="ovl-status" role="status">
-                <span>{t('overlay.sourceHealth.systemSilent')}</span>
+                <span>{sourceHealthWarning === 'system_capture_failed'
+                  ? t('overlay.sourceHealth.systemFailed')
+                  : t('overlay.sourceHealth.systemSilent')}</span>
                 {window.electronAPI?.platform === 'darwin' && (
                   <button
                     type="button"

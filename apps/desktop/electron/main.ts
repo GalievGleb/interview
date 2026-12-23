@@ -14,7 +14,10 @@ import {
   safeStorage,
   clipboard,
   systemPreferences,
+  powerMonitor,
+  screen,
 } from 'electron';
+import { BrowserTaskBridge, prepareAlphaNativeHost, type BrowserCaptureTicket } from './browserTaskBridge';
 import path from 'path';
 import fs from 'fs';
 import http from 'http';
@@ -50,7 +53,7 @@ import {
   type BackendErrorEnvelope,
 } from './backendResponseError';
 import {
-  hideOverlayAndShowMain,
+  hideOverlayAndShowMain as hideOverlayAndShowMainImmediately,
   hideOverlayOnly,
   hideWindowOnClose,
   isLiveWindow,
@@ -66,11 +69,14 @@ import {
   getAppIdentity,
   localApiConnectSources,
   resolveBuildChannel,
+  requiresStableAccount,
 } from './buildChannel';
 import {
   captureScreenWithoutOverlay,
   ScreenCaptureCoordinator,
   screenCaptureDataUrl,
+  screenCaptureBundle,
+  SCREEN_CAPTURE_NATIVE_SIZE,
   SCREEN_CAPTURE_THUMBNAIL_SIZE,
 } from './screenCapture';
 import { readinessFailureCopy } from './liveReadinessNotification';
@@ -83,10 +89,12 @@ import {
   type OverlayShowMode,
 } from './overlayWindowPrivacy';
 import { AccountClient, resolveAccountApiUrl, type PublicAccountState } from './accountClient';
-import { syncManagedLicenseAfterBackendReady } from './managedLicenseSync';
+import { supportsManagedLicenseRefresh, startManagedLicenseRefresh, syncManagedLicenseAfterBackendReady } from './managedLicenseSync';
 import { AccountSessionStore, createAccountSessionFiles } from './accountSessionStore';
 import { runGoogleDesktopOAuth } from './googleOAuth';
 import { BackupService, rendererBackupKeys } from './backupService';
+import { BackendLifecycle } from './backendLifecycle';
+import { BackupCoordinator } from './backupCoordinator';
 import { LazyWindow, showWindowAfterRendererReady } from './lazyWindow';
 import {
   macPrivacyPaneUrl,
@@ -111,6 +119,11 @@ function readPackagedBuildChannel(): unknown {
 
 const BUILD_CHANNEL = resolveBuildChannel(app.isPackaged, readPackagedBuildChannel());
 const APP_IDENTITY = getAppIdentity(BUILD_CHANNEL);
+const browserTaskEnabled = BUILD_CHANNEL === 'alpha' && process.platform === 'win32';
+let browserTaskBridge: BrowserTaskBridge | null = null;
+const extensionFolder = () => app.isPackaged
+  ? path.join(process.resourcesPath, 'skillcue-chrome')
+  : path.resolve(__dirname, '../../../extensions/skillcue-chrome');
 const isDeveloperBuild = BUILD_CHANNEL === 'dev' || BUILD_CHANNEL === 'alpha';
 
 function readPackagedAccountMetadata(): { accountApiUrl?: string; googleOAuthClientId?: string; googleOAuthClientSecret?: string } {
@@ -206,12 +219,10 @@ if (process.platform === 'win32') {
 let mainWindow: BrowserWindow | null = null;
 const overlayWindowSlot = new LazyWindow<BrowserWindow>(() => createOverlayWindow());
 const screenCaptureCoordinator = new ScreenCaptureCoordinator();
+let overlayDismissGeneration = 0;
 let overlayContentProtectionEnabled = false;
 let tray: Tray | null = null;
-let backendProcess: ChildProcess | null = null;
 let backendLogStream: fs.WriteStream | null = null;
-let backendRestartAttempts = 0;
-let backendRestartTimer: NodeJS.Timeout | null = null;
 let toggleOverlayShortcutBinding: PersistentGlobalShortcut | null = null;
 let toggleOverlayShortcutRetryTimer: NodeJS.Timeout | null = null;
 let forceAnswerShortcutBinding: PersistentGlobalShortcut | null = null;
@@ -227,9 +238,10 @@ let interviewCalendar: InterviewCalendarStore | null = null;
 let operationalTelemetry: OperationalTelemetryStore | null = null;
 let accountClient: AccountClient | null = null;
 let accountRestorePromise: Promise<unknown> | null = null;
+let accountMaintenance: ReturnType<typeof startManagedLicenseRefresh> | null = null;
+const refreshAccountOnResume = () => { void accountMaintenance?.refresh(); };
 let googleLoginPromise: Promise<PublicAccountState> | null = null;
-let backupService: BackupService | null = null;
-let pendingBackupImport: { token: string; path: string } | null = null;
+let backupCoordinator: BackupCoordinator | null = null;
 let activeInterviewEventId: string | null = null;
 let closingHhBrowserForQuit = false;
 let quitting = false;
@@ -240,8 +252,6 @@ let mainRenderRecoveryAttempts = 0;
 let mainRenderRecoveryTimer: NodeJS.Timeout | null = null;
 const MAX_MAIN_RENDER_RECOVERY_ATTEMPTS = 3;
 
-// Живой процесс не перезапускаем бесконечно: 3 попытки, дальше баннер «не в сети».
-const MAX_BACKEND_RESTARTS = 3;
 const updaterStatusStore = createUpdaterStatusStore((status) => {
   sendToWindows('updater:status', status);
 });
@@ -289,6 +299,24 @@ function initializeAccountClient(): void {
   accountRestorePromise = accountClient.restore()
     .then((state) => sendToWindows('account:state', state))
     .catch((error) => logMain('warn', 'account restore failed', error));
+  // Windows account entitlements expire within 24 hours; renew stable and Alpha.
+  if (supportsManagedLicenseRefresh(BUILD_CHANNEL, process.platform)) {
+    accountMaintenance = startManagedLicenseRefresh({
+      refresh: async () => {
+        if (quitting || !accountClient) return;
+        await accountRestorePromise;
+        if (!accountClient.getState().authenticated) await accountClient.restore();
+        if (quitting) return;
+        if (accountClient.getState().authenticated) await accountClient.refreshAccount();
+        if (!quitting) publishAccountState(accountClient.getState());
+      },
+      onError: (error) => {
+        logMain('warn', 'background account renewal failed', error);
+        if (!quitting && accountClient) publishAccountState(accountClient.getState());
+      },
+    });
+    powerMonitor.on('resume', refreshAccountOnResume);
+  }
 }
 
 async function updateLocalManagedLicense(key: string | null): Promise<void> {
@@ -304,31 +332,25 @@ async function updateLocalManagedLicense(key: string | null): Promise<void> {
   if (!response.ok) throw new Error(`MANAGED_LICENSE_SYNC_FAILED_${response.status}`);
 }
 
-async function stopBackendForBackupImport(): Promise<void> {
-  quitting = true;
-  const processToStop = backendProcess;
-  if (!processToStop?.pid) return;
-  await new Promise<void>((resolve) => {
-    let done = false;
-    const finish = () => {
-      if (done) return;
-      done = true;
-      backendProcess = null;
-      resolve();
-    };
-    processToStop.once('exit', finish);
-    if (process.platform === 'win32') {
-      const killer = spawn('taskkill', ['/pid', String(processToStop.pid), '/T', '/F'], {
-        windowsHide: true,
-      });
-      killer.once('error', finish);
-      killer.once('exit', () => setTimeout(finish, 100));
-    } else {
-      processToStop.kill();
-    }
-    setTimeout(finish, 5_000).unref?.();
-  });
+function terminateBackend(child: ChildProcess, failed: (error: Error) => void): void | (() => void) {
+  if (process.platform === 'win32' && child.pid) {
+    const killer = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true });
+    const exit = (code: number | null) => { if (code !== 0) failed(new Error(`BACKUP_BACKEND_KILL_FAILED:${code}`)); };
+    killer.once('error', failed);
+    killer.once('exit', exit);
+    return () => { killer.removeListener('exit', exit); /* retain error handler for late spawn errors */ };
+  }
+  if (!child.kill()) failed(new Error('BACKUP_BACKEND_KILL_FAILED'));
 }
+
+const backendLifecycle = new BackendLifecycle({
+  ping: pingBackendHealth,
+  launch: launchBackend,
+  terminate: terminateBackend,
+  onStarted: (child) => { void confirmBackendUp(child); },
+  onStatus: (status) => sendToWindows('backend:status', status),
+  log: logBackend,
+});
 
 function unavailableAccountState(): PublicAccountState {
   return {
@@ -346,7 +368,10 @@ function requireAccountClient(): AccountClient {
 }
 
 function publishAccountState(state: PublicAccountState): PublicAccountState {
-  if (BUILD_CHANNEL === 'alpha' && !state.authenticated) hideOverlay();
+  if (BUILD_CHANNEL === 'alpha' && !state.authenticated) {
+    browserTaskBridge?.cancel();
+    hideOverlay();
+  }
   sendToWindows('account:state', state);
   return state;
 }
@@ -438,12 +463,13 @@ function resolveBackendLaunch(): { cmd: string; args: string[]; cwd: string } | 
 
 /** Start the backend ourselves if nothing is already serving it. Best-effort:
  *  if Python/api-py isn't found we fall back to the renderer's offline banner. */
-async function ensureBackend(): Promise<void> {
-  if (await pingBackendHealth()) return; // a dev terminal (or prior run) is serving it
+function ensureBackend(): Promise<void> { return backendLifecycle.ensure(); }
+
+function launchBackend(): ChildProcess | null {
   const cfg = resolveBackendLaunch();
   if (!cfg) {
     console.warn('[backend] api-py not found — start the API manually or set SKILLCUE_API_DIR');
-    return;
+    return null;
   }
   try {
     const persistentDatabase = app.isPackaged
@@ -455,10 +481,9 @@ async function ensureBackend(): Promise<void> {
       SKILLCUE_PORT: new URL(API_URL).port || '8000',
       SKILLCUE_API_TOKEN: API_TOKEN,
       SKILLCUE_BUILD_CHANNEL: BUILD_CHANNEL,
-      // The macOS Stable build uses the account service. Do not expose a
+      // Stable builds use the account service. Do not expose a
       // previously stored device trial before sign-in or after sign-out.
-      SKILLCUE_ACCOUNT_REQUIRED: process.platform === 'darwin'
-        && BUILD_CHANNEL === 'stable' && ACCOUNT_API_URL ? '1' : '0',
+      SKILLCUE_ACCOUNT_REQUIRED: requiresStableAccount(BUILD_CHANNEL, ACCOUNT_API_URL) ? '1' : '0',
       ...(BUILD_CHANNEL === 'dev' ? { SKILLCUE_DEV_TOOLS: '1' } : {}),
       // Бэкенд подхватит как settings.skillcue_gateway_url (BYOK-фолбэк на гейтвей).
       SKILLCUE_GATEWAY_URL,
@@ -466,7 +491,7 @@ async function ensureBackend(): Promise<void> {
         ? { DATABASE_URL: sqliteDatabaseUrl(persistentDatabase) }
         : {}),
     };
-    backendProcess = spawn(cfg.cmd, cfg.args, {
+    const child = spawn(cfg.cmd, cfg.args, {
       cwd: cfg.cwd,
       env,
       stdio: 'pipe',
@@ -474,37 +499,29 @@ async function ensureBackend(): Promise<void> {
       // packaged binary is a direct path and must NOT go through a shell.
       shell: !app.isPackaged && process.platform === 'win32',
     });
-    backendProcess.stdout?.on('data', (d) => logBackend(String(d)));
-    backendProcess.stderr?.on('data', (d) => logBackend(String(d)));
-    backendProcess.on('exit', (code) => {
-      logBackend(`process exited with code ${code}`);
-      backendProcess = null;
-      scheduleBackendRestart();
-    });
-    backendProcess.on('error', (err) => {
-      logBackend(`failed to launch: ${err.message}`);
-      backendProcess = null;
-      scheduleBackendRestart();
-    });
-    void confirmBackendUp();
+    child.stdout?.on('data', (d) => logBackend(String(d)));
+    child.stderr?.on('data', (d) => logBackend(String(d)));
+    return child;
   } catch (err) {
     console.warn('[backend] could not start:', err);
+    return null;
   }
 }
 
 /** После запуска ждём health и сообщаем renderer'у «ок». */
-async function confirmBackendUp(): Promise<void> {
+async function confirmBackendUp(child: ChildProcess): Promise<void> {
   for (let i = 0; i < 40; i += 1) {
-    if (quitting) return;
+    if (backendLifecycle.blocked || backendLifecycle.process !== child) return;
     if (await pingBackendHealth()) {
-      backendRestartAttempts = 0;
+      if (backendLifecycle.blocked || backendLifecycle.process !== child) return;
+      backendLifecycle.markReady();
       sendToWindows('backend:status', { state: 'ok' });
       if (accountClient) void syncManagedLicenseAfterBackendReady({
         accountReady: accountRestorePromise,
         sync: () => accountClient!.syncManagedLicense(),
         publish: () => sendToWindows('account:state', accountClient?.getState()),
         wait: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-        shouldStop: () => quitting,
+        shouldStop: () => backendLifecycle.blocked || backendLifecycle.process !== child,
         onError: (error) => logMain('warn', 'managed account license sync failed', error),
       });
       return;
@@ -513,38 +530,15 @@ async function confirmBackendUp(): Promise<void> {
   }
 }
 
-/** Бэкенд умер посреди работы: рестарт с нарастающей паузой, максимум 3 раза. */
-function scheduleBackendRestart(): void {
-  if (quitting || backendRestartTimer) return;
-  if (backendRestartAttempts >= MAX_BACKEND_RESTARTS) {
-    sendToWindows('backend:status', { state: 'failed' });
-    return;
-  }
-  backendRestartAttempts += 1;
-  sendToWindows('backend:status', {
-    state: 'restarting',
-    attempt: backendRestartAttempts,
-    max: MAX_BACKEND_RESTARTS,
-  });
-  backendRestartTimer = setTimeout(() => {
-    backendRestartTimer = null;
-    void ensureBackend();
-  }, 1000 * backendRestartAttempts);
-}
-
 function stopBackend(): void {
-  if (!backendProcess) return;
+  backendLifecycle.beginQuit();
+  const child = backendLifecycle.process;
+  if (!child) return;
   try {
-    if (process.platform === 'win32' && backendProcess.pid) {
-      // Kill the whole tree — the shell wrapper spawns uvicorn as a child.
-      spawn('taskkill', ['/pid', String(backendProcess.pid), '/T', '/F']);
-    } else {
-      backendProcess.kill();
-    }
+    terminateBackend(child, (error) => logBackend(error.message));
   } catch {
     /* ignore */
   }
-  backendProcess = null;
 }
 
 function getPreloadPath(): string {
@@ -633,6 +627,7 @@ function createMainWindow(): BrowserWindow {
         }),
     webPreferences: {
       preload: getPreloadPath(),
+      additionalArguments: browserTaskEnabled ? ['--skillcue-alpha-browser-task'] : [],
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
@@ -689,7 +684,15 @@ function createMainWindow(): BrowserWindow {
 }
 
 function hideOverlay(): void {
+  overlayDismissGeneration += 1;
   hideOverlayOnly(overlayWindowSlot.peek());
+}
+
+function hideOverlayAndShowMain(
+  ...args: Parameters<typeof hideOverlayAndShowMainImmediately>
+): void {
+  overlayDismissGeneration += 1;
+  hideOverlayAndShowMainImmediately(...args);
 }
 
 function moveOverlay(dx: number, dy: number): void {
@@ -741,6 +744,7 @@ function createOverlayWindow(): BrowserWindow {
     acceptFirstMouse: true,
     webPreferences: {
       preload: getPreloadPath(),
+      additionalArguments: browserTaskEnabled ? ['--skillcue-alpha-browser-task'] : [],
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
@@ -819,6 +823,7 @@ function setActiveInterviewEvent(id: string | null): boolean {
 
 function registerIpc(): void {
   const trustedChannels = new Set([
+    'browser-task:status', 'browser-task:open-folder', 'browser-task:disconnect', 'browser-task:cancel-capture',
     'app:writeClipboardText',
     'hh-assistant:get-state', 'hh-assistant:save-config', 'hh-assistant:open-browser', 'hh-assistant:scan',
     'hh-assistant:run-now', 'hh-assistant:apply-vacancy-url', 'hh-assistant:apply-all', 'hh-assistant:apply-one',
@@ -830,25 +835,39 @@ function registerIpc(): void {
     'hh-oauth:get-state', 'hh-oauth:get-config', 'hh-oauth:save-config', 'hh-oauth:start-auth', 'hh-oauth:exchange-code',
     'hh-oauth:logout', 'hh-oauth:get-resumes', 'hh-oauth:get-me', 'hh-chat:get-state', 'hh-chat:get-config',
     'hh-chat:save-config', 'hh-chat:set-enabled', 'hh-chat:poll-now', 'hh-chat:answer-decision', 'hh-chat:decline-decision',
-    'hh-chat:forget-fact',
+    'hh-chat:forget-fact', 'hh-chat:prepare-decision-drafts',
     'interview-calendar:get-state', 'interview-calendar:save-settings', 'interview-calendar:upsert-event',
     'interview-calendar:remove-event', 'interview-calendar:attach-session', 'interview-calendar:save-outcome',
     'interview-calendar:dismiss-thread', 'overlay:move', 'overlay:resize', 'app:getAutoLaunch', 'app:setAutoLaunch',
     'account:get-state', 'account:google-login', 'account:register', 'account:verify-email', 'account:login',
     'account:request-verification', 'account:request-password-reset', 'account:confirm-password-reset',
     'account:list-devices', 'account:revoke-device', 'account:create-checkout', 'account:logout',
-    'account:refresh',
-    'backup:keys', 'backup:export', 'backup:preview', 'backup:apply', 'backup:restart',
+    'account:refresh', 'account:import-license',
+    'backup:keys', 'backup:export', 'backup:preview', 'backup:prepare', 'backup:cancel', 'backup:apply', 'backup:restart',
     'media-permissions:get-status', 'media-permissions:request-microphone',
     'media-permissions:open-settings',
+    'overlay:captureScreenDetailed',
   ]);
   const originalHandle = ipcMain.handle.bind(ipcMain);
   type IpcHandler = Parameters<typeof ipcMain.handle>[1];
   const guardedHandle = (channel: string, listener: IpcHandler) => originalHandle(channel, (event, ...args) => {
     if (trustedChannels.has(channel)) assertTrustedSender(event);
+    if (backupCoordinator && (
+      channel.startsWith('hh-assistant:') || channel.startsWith('hh-chat:') ||
+      channel.startsWith('interview-calendar:') || channel === 'keybinds:setToggleOverlay'
+    )) return backupCoordinator.runStoreOperation(() => listener(event, ...args));
     return listener(event, ...args);
   });
   const handle = guardedHandle;
+  if (browserTaskEnabled) {
+    handle('browser-task:status', () => browserTaskBridge?.status() ?? { connected: false, registration: 'unavailable' });
+    handle('browser-task:open-folder', async () => {
+      const error = await shell.openPath(extensionFolder());
+      if (error) throw new Error('BROWSER_EXTENSION_FOLDER_UNAVAILABLE');
+    });
+    handle('browser-task:disconnect', () => { browserTaskBridge?.disconnect(); });
+    handle('browser-task:cancel-capture', () => { browserTaskBridge?.cancel(); });
+  }
   // Source-contract markers retained for renderer compatibility tests:
   // ipcMain.handle('app:getBuildChannel', () => BUILD_CHANNEL)
   // ipcMain.handle('hh-assistant:request-login-code'
@@ -920,6 +939,8 @@ function registerIpc(): void {
   });
 
   handle('account:get-state', () => accountClient?.getState() ?? unavailableAccountState());
+  handle('account:import-license', async (_event, key: string) =>
+    publishAccountState(await requireAccountClient().importLicense(key)));
   handle('account:refresh', async () =>
     publishAccountState(await requireAccountClient().refreshAccount()));
   handle('account:google-login', () => {
@@ -956,59 +977,37 @@ function registerIpc(): void {
     safeOpenExternal(result.checkoutUrl);
     return { opened: true };
   });
-  handle('account:logout', async () => publishAccountState(await requireAccountClient().logout()));
+  handle('account:logout', async () => {
+    browserTaskBridge?.cancel();
+    const client = requireAccountClient();
+    const logout = client.logout();
+    publishAccountState(client.getState());
+    return publishAccountState(await logout);
+  });
   handle('backup:keys', () => rendererBackupKeys());
   handle('backup:export', async (_event, rendererStorage: Record<string, string>) => {
-    if (!backupService) throw new Error('BACKUP_UNAVAILABLE');
-    const date = new Date().toISOString().slice(0, 10);
-    const selected = await dialog.showSaveDialog({
-      title: 'Сохранить резервную копию SkillCue',
-      defaultPath: path.join(app.getPath('documents'), `SkillCue-backup-${date}.skillcue-backup`),
-      filters: [{ name: 'Резервная копия SkillCue', extensions: ['skillcue-backup'] }],
-    });
-    if (selected.canceled || !selected.filePath) return { canceled: true as const };
-    await stopBackendForBackupImport();
-    try {
-      return { canceled: false as const, ...backupService.exportTo(selected.filePath, rendererStorage) };
-    } finally {
-      quitting = false;
-      void ensureBackend();
-    }
+    if (!backupCoordinator) throw new Error('BACKUP_UNAVAILABLE');
+    return backupCoordinator.export(rendererStorage);
   });
   handle('backup:preview', async () => {
-    if (!backupService) throw new Error('BACKUP_UNAVAILABLE');
-    const selected = await dialog.showOpenDialog({
-      title: 'Выбрать резервную копию SkillCue',
-      properties: ['openFile'],
-      filters: [{ name: 'Резервная копия SkillCue', extensions: ['skillcue-backup'] }],
-    });
-    if (selected.canceled || !selected.filePaths[0]) return { canceled: true as const };
-    const token = crypto.randomBytes(24).toString('base64url');
-    const preview = backupService.preview(selected.filePaths[0]);
-    pendingBackupImport = { token, path: selected.filePaths[0] };
-    return { canceled: false as const, token, ...preview };
+    if (!backupCoordinator) throw new Error('BACKUP_UNAVAILABLE');
+    return backupCoordinator.preview();
+  });
+  handle('backup:prepare', (_event, token: string) => {
+    if (!backupCoordinator) throw new Error('BACKUP_UNAVAILABLE');
+    return backupCoordinator.prepare(token);
+  });
+  handle('backup:cancel', (_event, token: string) => {
+    if (!backupCoordinator) throw new Error('BACKUP_UNAVAILABLE');
+    return backupCoordinator.cancel(token);
   });
   handle('backup:apply', async (_event, token: string, currentRendererStorage: Record<string, string>) => {
-    if (!backupService || !pendingBackupImport || token !== pendingBackupImport.token) {
-      throw new Error('BACKUP_IMPORT_NOT_CONFIRMED');
-    }
-    const source = pendingBackupImport.path;
-    pendingBackupImport = null;
-    await stopBackendForBackupImport();
-    try {
-      return backupService.apply(source, currentRendererStorage);
-    } catch (error) {
-      quitting = false;
-      void ensureBackend();
-      throw error;
-    }
+    if (!backupCoordinator) throw new Error('BACKUP_UNAVAILABLE');
+    return backupCoordinator.apply(token, currentRendererStorage);
   });
   handle('backup:restart', () => {
-    setTimeout(() => {
-      app.relaunch();
-      app.exit(0);
-    }, 100);
-    return { restarting: true as const };
+    if (!backupCoordinator) throw new Error('BACKUP_UNAVAILABLE');
+    return backupCoordinator.restart();
   });
 
   handle('hh-assistant:get-state', () => hhBrowserAssistant?.getState());
@@ -1238,8 +1237,8 @@ function registerIpc(): void {
         `OS: ${process.platform} ${os.release()} ${os.arch()}`,
         `RAM: ${Math.round(os.totalmem() / 1024 ** 3)} GB`,
         `Backend online: ${online}`,
-        `Backend managed by app: ${backendProcess !== null}`,
-        `Restart attempts: ${backendRestartAttempts}`,
+        `Backend managed by app: ${backendLifecycle.process !== null}`,
+        `Restart attempts: ${backendLifecycle.attempts}`,
         `Date: ${new Date().toISOString()}`,
       ].join('\n');
       fs.writeFileSync(path.join(dir, 'system-info.txt'), info, 'utf8');
@@ -1420,33 +1419,68 @@ function registerIpc(): void {
   });
   handle('overlay:hide', () => hideOverlay());
 
-  handle('overlay:captureScreen', async () => {
+  const captureOverlayScreen = async (detailed: boolean) => {
     if (!requireOverlayAccount()) throw new Error('ACCOUNT_AUTH_REQUIRED');
+    const captureEpoch = browserTaskBridge?.generation;
     // Capture the interview task, not the floating assistant that may cover it.
     // The overlay is restored inactive so the editor/call keeps keyboard focus.
     try {
       const overlayWindow = overlayWindowSlot.peek();
       const currentOverlay = isLiveWindow(overlayWindow) ? overlayWindow : null;
+      const dismissGeneration = overlayDismissGeneration;
       return await screenCaptureCoordinator.run(() =>
         captureScreenWithoutOverlay(
           currentOverlay,
           async () => {
+            if (captureEpoch !== browserTaskBridge?.generation) throw new Error('BROWSER_CANCELLED');
+            let ticket: BrowserCaptureTicket | undefined;
+            let browserTaskIssue: string | undefined;
+            if (detailed && browserTaskBridge) {
+              try { ticket = await browserTaskBridge.capture(); }
+              catch { browserTaskIssue = 'Полный текст из Chrome недоступен. Используется снимок экрана.'; }
+            }
             const sources = await desktopCapturer.getSources({
               types: ['screen'],
-              thumbnailSize: SCREEN_CAPTURE_THUMBNAIL_SIZE,
+              thumbnailSize: detailed ? SCREEN_CAPTURE_NATIVE_SIZE : SCREEN_CAPTURE_THUMBNAIL_SIZE,
             });
-            const primary = sources[0];
+            const displayId = ticket ? screen.getDisplayMatching(screen.screenToDipRect(null, ticket.foreground.rect)).id : undefined;
+            const matching = displayId === undefined ? undefined : sources.find(source => source.display_id === String(displayId));
+            const primary = matching ?? sources[0];
+            if (detailed) {
+              const bundle = primary ? screenCaptureBundle(primary.thumbnail) : {
+                image: '', detailImages: [], detailStatus: 'unavailable' as const,
+              };
+              if (ticket && matching && bundle.image && browserTaskBridge) {
+                try {
+                  const browserTaskDocument = await browserTaskBridge.validate(ticket);
+                  if (captureEpoch !== browserTaskBridge.generation) throw new Error('BROWSER_CANCELLED');
+                  return { ...bundle, browserTaskDocument, browserTaskIssue: browserTaskDocument.issues.join('; ') || undefined };
+                } catch { browserTaskIssue = 'Задание или вкладка изменились во время снимка. Полный текст не приложен.'; }
+              } else if (ticket) browserTaskIssue = 'Не удалось сопоставить экран Chrome. Полный текст не приложен.';
+              return { ...bundle, browserTaskIssue };
+            }
             return primary ? screenCaptureDataUrl(primary.thumbnail) : '';
           },
           () => {
-            if (isLiveWindow(currentOverlay)) showOverlayWindow(currentOverlay, 'inactive');
+            // Закрытие пользователем или выход из аккаунта отменяют восстановление.
+            if (dismissGeneration === overlayDismissGeneration && isLiveWindow(currentOverlay)) {
+              showOverlayWindow(currentOverlay, 'inactive');
+            }
           },
         ),
       );
     } catch (err) {
+      browserTaskBridge?.cancel();
       console.warn('[overlay] screen capture failed:', err);
-      return '';
+      return detailed ? { image: '', detailImages: [], detailStatus: 'unavailable' as const } : '';
     }
+  };
+  handle('overlay:captureScreen', () => captureOverlayScreen(false));
+  handle('overlay:captureScreenDetailed', async () => {
+    const result = await captureOverlayScreen((BUILD_CHANNEL === 'alpha' || BUILD_CHANNEL === 'stable') && process.platform === 'win32');
+    return typeof result === 'string'
+      ? { image: result, detailImages: [], detailStatus: 'unnecessary' as const }
+      : result;
   });
 
   handle('overlay:openApp', () => {
@@ -1511,6 +1545,7 @@ function registerIpc(): void {
   });
 
   handle('overlay:liveState', (_e, active: boolean) => {
+    if (!active) browserTaskBridge?.cancel();
     updateCoordinator.setLive(!!active);
     // Live-сессия крутится в окне оверлея; главное окно не видит его событий,
     // поэтому пробрасываем состояние туда — сайдбар-хронометр и веха активации.
@@ -1584,6 +1619,7 @@ function loadMainSettings(): Record<string, unknown> {
 }
 
 function saveMainSetting(key: string, value: unknown): void {
+  if (backupCoordinator?.paused) throw new Error('BACKUP_IN_PROGRESS');
   try {
     fs.writeFileSync(
       mainSettingsPath(),
@@ -1945,8 +1981,45 @@ if (!hasSingleInstanceLock) {
 
   app.whenReady().then(() => {
     Menu.setApplicationMenu(null);
+    if (browserTaskEnabled) {
+      const bridge = new BrowserTaskBridge(app.getPath('userData'));
+      browserTaskBridge = bridge;
+      void bridge.start().then(() => {
+        if (app.isPackaged) bridge.registration = prepareAlphaNativeHost(
+          app.getPath('userData'), path.join(process.resourcesPath, 'backend', 'skillcue-backend.exe'),
+        );
+      }).catch(() => { bridge.registration = 'unavailable'; });
+    }
     operationalTelemetry = new OperationalTelemetryStore(app.getPath('userData'), app.getVersion());
-    backupService = new BackupService(app.getPath('userData'));
+    backupCoordinator = new BackupCoordinator(new BackupService(app.getPath('userData')), {
+      pause: () => backendLifecycle.pause(),
+      resume: () => backendLifecycle.resume(),
+      suspendStores: () => {
+        hhBrowserAssistant?.suspendForBackup();
+        hhChatBrowser?.stopPolling();
+      },
+      resumeStores: () => {
+        hhBrowserAssistant?.resumeAfterBackup();
+        if (hhChatBrowser?.getState().enabled) hhChatBrowser.startPolling();
+      },
+      chooseExport: async () => {
+        const date = new Date().toISOString().slice(0, 10);
+        const selected = await dialog.showSaveDialog({
+          title: 'Сохранить резервную копию SkillCue',
+          defaultPath: path.join(app.getPath('documents'), `SkillCue-backup-${date}.skillcue-backup`),
+          filters: [{ name: 'Резервная копия SkillCue', extensions: ['skillcue-backup'] }],
+        });
+        return selected.canceled ? null : selected.filePath ?? null;
+      },
+      chooseImport: async () => {
+        const selected = await dialog.showOpenDialog({
+          title: 'Выбрать резервную копию SkillCue', properties: ['openFile'],
+          filters: [{ name: 'Резервная копия SkillCue', extensions: ['skillcue-backup'] }],
+        });
+        return selected.canceled ? null : selected.filePaths[0] ?? null;
+      },
+      restart: () => { app.relaunch(); setTimeout(() => app.exit(0), 100); },
+    });
     initializeAccountClient();
     void ensureBackend();
     setupContentSecurityPolicy();
@@ -2214,6 +2287,8 @@ if (!hasSingleInstanceLock) {
   const disposeServices = (): void => {
     if (shutdownDisposed) return;
     shutdownDisposed = true;
+    accountMaintenance?.dispose();
+    powerMonitor.removeListener('resume', refreshAccountOnResume);
     for (const [name, dispose] of [
       ['hhChatBrowser', () => hhChatBrowser?.dispose()],
       ['hhOAuthService', () => hhOAuthService?.dispose()],
@@ -2225,11 +2300,12 @@ if (!hasSingleInstanceLock) {
   };
 
   app.on('before-quit', (event) => {
+    void browserTaskBridge?.dispose();
     // Плановый выход: 'exit' убитого бэкенда не должен запускать рестарт.
     quitting = true;
-    if (backendRestartTimer) clearTimeout(backendRestartTimer);
+    backendLifecycle.beginQuit();
     disposeServices();
-    if (!closingHhBrowserForQuit && hhBrowserAssistant?.getState().browserOpen) {
+    if (!backupCoordinator?.paused && !closingHhBrowserForQuit && hhBrowserAssistant?.getState().browserOpen) {
       event.preventDefault();
       closingHhBrowserForQuit = true;
       void Promise.race([

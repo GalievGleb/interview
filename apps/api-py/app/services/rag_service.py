@@ -3,8 +3,10 @@ import json
 import logging
 import math
 
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from app.core.errors import AppError
 from app.db.models import DocChunk, Document
 from app.services import provider_adapter
 
@@ -59,42 +61,95 @@ def chunk_text(text: str) -> list[str]:
 
 
 async def index_document(db: Session, document: Document) -> int:
-    chunks = chunk_text(document.raw_text)
-    if not chunks:
-        return 0
+    document_id = document.id
+    source_text = document.raw_text or ""
+    chunks = chunk_text(source_text)
+
+    # A refresh may have opened a read transaction. Do not carry that
+    # snapshot (or any lock) across the external embeddings await.
+    db.rollback()
 
     embeddings: list[list[float] | None]
-    try:
+    if not chunks:
         embeddings = []
-        for start in range(0, len(chunks), EMBED_BATCH_SIZE):
-            batch = chunks[start : start + EMBED_BATCH_SIZE]
-            batch_embeddings = await provider_adapter.embed(batch)
-            embeddings.extend(batch_embeddings)
-    except Exception as exc:
-        logger.warning("Embedding failed, storing chunks without vectors: %s", exc)
-        embeddings = [None] * len(chunks)
+    else:
+        try:
+            embeddings = []
+            for start in range(0, len(chunks), EMBED_BATCH_SIZE):
+                batch = chunks[start : start + EMBED_BATCH_SIZE]
+                batch_embeddings = await provider_adapter.embed(batch)
+                embeddings.extend(batch_embeddings)
+        except Exception as exc:
+            logger.warning("Embedding failed, storing chunks without vectors: %s", exc)
+            embeddings = [None] * len(chunks)
 
-    for i, chunk in enumerate(chunks):
-        emb = embeddings[i] if i < len(embeddings) else None
-        db.add(
-            DocChunk(
-                document_id=document.id,
-                chunk_index=i,
-                text=chunk,
-                embedding=json.dumps(emb) if emb else None,
-            )
+    begin_document_write(db)
+    try:
+        current_source = (
+            db.query(Document.raw_text).filter(Document.id == document_id).one_or_none()
         )
-    db.commit()
+        if current_source is None:
+            raise AppError("Document not found", 404, "not_found")
+        if (current_source[0] or "") != source_text:
+            db.rollback()
+            return 0
+
+        db.query(DocChunk).filter(DocChunk.document_id == document_id).delete(
+            synchronize_session=False
+        )
+        for i, chunk in enumerate(chunks):
+            emb = embeddings[i] if i < len(embeddings) else None
+            db.add(
+                DocChunk(
+                    document_id=document_id,
+                    chunk_index=i,
+                    text=chunk,
+                    embedding=json.dumps(emb) if emb else None,
+                )
+            )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     return len(chunks)
 
 
-def _cosine(a: list[float], b: list[float]) -> float:
+def begin_document_write(db: Session) -> None:
+    """Start the shared short writer-order transaction for document mutations."""
+    if db.in_transaction():
+        db.rollback()
+    db.execute(text("BEGIN IMMEDIATE"))
+
+
+def _valid_vector(value: object) -> list[float] | None:
+    if not isinstance(value, list) or not value:
+        return None
+    vector: list[float] = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            return None
+        try:
+            number = float(item)
+        except OverflowError:
+            return None
+        if not math.isfinite(number):
+            return None
+        vector.append(number)
+    if not any(vector):
+        return None
+    return vector
+
+
+def _cosine(a: list[float], b: list[float]) -> float | None:
+    if len(a) != len(b):
+        return None
     dot = sum(x * y for x, y in zip(a, b))
     na = math.sqrt(sum(x * x for x in a))
     nb = math.sqrt(sum(y * y for y in b))
     if na == 0 or nb == 0:
-        return 0.0
-    return dot / (na * nb)
+        return None
+    score = dot / (na * nb)
+    return score if math.isfinite(score) else None
 
 
 async def search(
@@ -108,17 +163,27 @@ async def search(
         return []
 
     try:
-        query_emb = (await provider_adapter.embed([query]))[0]
+        raw_query_embeddings = await provider_adapter.embed([query])
+        query_emb = _valid_vector(raw_query_embeddings[0] if raw_query_embeddings else None)
     except Exception as exc:
         logger.warning("Query embedding failed, falling back to keyword match: %s", exc)
+        return _keyword_search(rows, query, top_k)
+    if query_emb is None:
         return _keyword_search(rows, query, top_k)
 
     scored: list[tuple[float, DocChunk]] = []
     for row in rows:
         if not row.embedding:
             continue
-        emb = json.loads(row.embedding)
-        scored.append((_cosine(query_emb, emb), row))
+        try:
+            emb = _valid_vector(json.loads(row.embedding))
+        except (TypeError, ValueError, json.JSONDecodeError):
+            continue
+        if emb is None:
+            continue
+        score = _cosine(query_emb, emb)
+        if score is not None:
+            scored.append((score, row))
 
     if not scored:
         return _keyword_search(rows, query, top_k)

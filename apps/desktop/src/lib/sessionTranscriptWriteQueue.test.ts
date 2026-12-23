@@ -38,7 +38,7 @@ describe('SessionTranscriptWriteQueue', () => {
     expect(drained).toHaveBeenCalledOnce();
   });
 
-  it('continues after a failed write so ending the session cannot hang', async () => {
+  it('retains a failed write and rejects drain instead of losing ordered lines', async () => {
     const queue = new SessionTranscriptWriteQueue();
     const next = vi.fn(async () => undefined);
 
@@ -47,7 +47,28 @@ describe('SessionTranscriptWriteQueue', () => {
     });
     queue.enqueue('session-1', next);
 
-    await expect(queue.drain('session-1')).resolves.toBeUndefined();
-    expect(next).toHaveBeenCalledOnce();
+    await expect(queue.drain('session-1')).rejects.toThrow('network failure');
+    expect(next).not.toHaveBeenCalled();
+  });
+
+  it('retries retained writes in order with a bounded number of attempts per drain', async () => {
+    const queue = new SessionTranscriptWriteQueue();
+    const saved: string[] = [];
+    let offline = true;
+    let attempts = 0;
+    queue.enqueue('a', async () => {
+      attempts += 1;
+      if (offline) throw new Error('offline');
+      saved.push('first');
+    });
+    queue.enqueue('a', async () => { saved.push('second'); });
+    queue.enqueue('b', async () => { saved.push('other session'); });
+    await queue.drain('b');
+    await expect(queue.drain('a')).rejects.toThrow('offline');
+    expect(attempts).toBeLessThanOrEqual(4);
+    expect(saved).toEqual(['other session']);
+    offline = false;
+    await queue.drain('a');
+    expect(saved).toEqual(['other session', 'first', 'second']);
   });
 });

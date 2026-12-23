@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import sys
+
 from app.services.preferences import AiPreferencesModel, load_preferences
 
 AUTO = "auto"
@@ -15,6 +18,13 @@ VACANCY_DEFAULT_MODEL = "openai/gpt-4o"
 # mini's 3.2–4.1 s. Invalid JSON is retried once with the stable GPT fallback.
 FEEDBACK_DEFAULT_MODEL = "qwen/qwen3.5-flash-02-23"
 FAST_CORE_DEFAULT_MODEL = "qwen/qwen3.5-flash-02-23"
+ALPHA_FAST_MODEL = "deepseek/deepseek-v4.1-flash-1017"
+
+
+def is_windows_fast_dialogue() -> bool:
+    return sys.platform in {"win32", "darwin"} and os.environ.get("SKILLCUE_BUILD_CHANNEL", "").strip().lower() in {"alpha", "stable"}
+
+
 # Comparisons and classifications need reliable category/guarantee handling.
 # Gemini won the repeated general-reasoning corpus without adding a second call;
 # Qwen remains the lower-latency default for all other live intents.

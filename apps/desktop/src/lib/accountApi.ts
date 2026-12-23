@@ -18,6 +18,7 @@ export const accountApi = {
   getState: (): Promise<AccountState> =>
     window.electronAPI?.account?.getState?.() ?? Promise.resolve(unavailableState),
   refresh: (): Promise<AccountState> => bridge().refresh(),
+  importLicense: (key: string): Promise<AccountState> => bridge().importLicense(key),
   googleLogin: (): Promise<AccountState> => bridge().googleLogin(),
   register: (email: string, password: string) => bridge().register(email, password),
   verifyEmail: (email: string, code: string): Promise<AccountState> => bridge().verifyEmail(email, code),

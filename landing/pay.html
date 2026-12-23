@@ -38,11 +38,21 @@
     .summary { display: flex; align-items: baseline; justify-content: space-between; padding: 16px; border: 1px solid var(--line); border-radius: var(--radius-md); background: rgba(255,255,255,.025); margin-bottom: 20px; }
     .summary .plan { font-weight: 600; }
     .summary .plan small { display: block; color: var(--muted); font-weight: 400; font-size: 12px; margin-top: 2px; }
-    .summary .amount { font-family: var(--display); font-size: 24px; font-weight: 700; }
+    .summary .amount { font-family: var(--display); font-size: 24px; font-weight: 700; text-align: right; }
     .summary .amount small { font-size: 12px; color: var(--muted); font-weight: 400; }
+    .summary .old-price { display: block; font-size: 13px; color: var(--muted); text-decoration: line-through; font-weight: 500; margin-bottom: 2px; }
+    .promo-badge { display: inline-block; margin-top: 4px; font-size: 11px; font-weight: 600; color: var(--green-2); background: rgba(70,211,125,.14); border: 1px solid rgba(70,211,125,.28); border-radius: 999px; padding: 2px 8px; }
     label { display: block; font-size: 13px; color: var(--soft); margin-bottom: 6px; }
-    input[type=email] { width: 100%; padding: 13px 14px; border-radius: 12px; border: 1px solid var(--line-strong); background: rgba(255,255,255,.03); color: var(--text); font: inherit; font-size: 15px; }
-    input[type=email]:focus { outline: none; border-color: var(--green); }
+    input[type=email], input[type=text] { width: 100%; padding: 13px 14px; border-radius: 12px; border: 1px solid var(--line-strong); background: rgba(255,255,255,.03); color: var(--text); font: inherit; font-size: 15px; }
+    input[type=email]:focus, input[type=text]:focus { outline: none; border-color: var(--green); }
+    .promo-row { display: flex; gap: 8px; margin-bottom: 6px; }
+    .promo-row input { flex: 1; text-transform: uppercase; letter-spacing: .04em; }
+    .promo-btn { padding: 0 16px; border-radius: 12px; border: 1px solid var(--line-strong); background: rgba(255,255,255,.06); color: var(--text); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+    .promo-btn:hover { border-color: var(--green); color: var(--green-2); }
+    .promo-btn:disabled { opacity: .55; cursor: default; }
+    .promo-msg { font-size: 12px; min-height: 16px; margin: 0 0 14px; color: var(--muted); }
+    .promo-msg.ok { color: var(--green-2); }
+    .promo-msg.err { color: var(--danger); }
     .hint { font-size: 12px; color: var(--muted); margin-top: 6px; }
     .pay { width: 100%; margin-top: 20px; padding: 15px; border: 0; border-radius: 13px; background: linear-gradient(180deg, #65df91, #34c96f); color: #052013; font: inherit; font-weight: 700; font-size: 15px; cursor: pointer; }
     .pay:disabled { opacity: .55; cursor: default; }
@@ -64,12 +74,23 @@
 
     <div class="summary">
       <div class="plan" id="planLabel">Тариф</div>
-      <div class="amount"><span id="amount">—</span> <small id="per">₽</small></div>
+      <div class="amount">
+        <span class="old-price" id="oldPrice" style="display:none"></span>
+        <span id="amount">—</span> <small id="per">₽</small>
+        <div id="promoBadgeWrap" style="display:none"><span class="promo-badge" id="promoBadge"></span></div>
+      </div>
     </div>
 
-    <label for="email">E-mail для чека и ключа</label>
+    <label for="promo">Промокод (если есть)</label>
+    <div class="promo-row">
+      <input type="text" id="promo" placeholder="Например, IVAN" autocomplete="off" spellcheck="false" />
+      <button class="promo-btn" id="promoBtn" type="button">Применить</button>
+    </div>
+    <p class="promo-msg" id="promoMsg"></p>
+
+    <label for="email">E-mail аккаунта SkillCue (для чека и подписки)</label>
     <input type="email" id="email" placeholder="you@example.com" autocomplete="email" inputmode="email" />
-    <p class="hint">На эту почту придёт чек. Ключ покажем на следующем шаге сразу после оплаты.</p>
+    <p class="hint">Укажите ту же почту, с которой входите в SkillCue — подписка привяжется автоматически, а ключ покажем сразу после оплаты.</p>
 
     <button class="pay" id="payBtn" type="button">Перейти к оплате</button>
     <div class="err" id="err" role="alert"></div>
@@ -92,21 +113,103 @@
     const params = new URLSearchParams(location.search);
     let plan = params.get('plan') === 'basic' ? 'basic' : 'max';
     let period = params.get('period') === 'yearly' ? 'yearly' : 'monthly';
+    let activePromo = null; // { code, discountPercent, originalRub, finalRub, savedRub }
 
     const $ = (id) => document.getElementById(id);
     function render() {
       const p = PRICES[plan];
+      const baseRub = p[period];
+      const finalRub = activePromo
+        ? Math.max(1, Math.round((baseRub * (100 - activePromo.discountPercent)) / 100))
+        : baseRub;
       $('planTitle').textContent = 'Подписка SkillCue ' + p.name;
       $('planLabel').innerHTML = 'Тариф SkillCue ' + p.name +
         '<small>' + (period === 'yearly' ? 'на год' : 'на месяц') + '</small>';
-      $('amount').textContent = p[period].toLocaleString('ru-RU');
+      $('amount').textContent = finalRub.toLocaleString('ru-RU');
       $('per').textContent = period === 'yearly' ? '₽ / год' : '₽ / мес';
+      if (activePromo && finalRub < baseRub) {
+        $('oldPrice').textContent = baseRub.toLocaleString('ru-RU') + ' ₽';
+        $('oldPrice').style.display = 'block';
+        $('promoBadge').textContent = '−' + activePromo.discountPercent + '% · ' + activePromo.code;
+        $('promoBadgeWrap').style.display = 'block';
+      } else {
+        $('oldPrice').style.display = 'none';
+        $('promoBadgeWrap').style.display = 'none';
+      }
       document.querySelectorAll('.seg button').forEach((b) =>
         b.classList.toggle('on', b.dataset.period === period));
     }
     document.querySelectorAll('.seg button').forEach((b) =>
       b.addEventListener('click', () => { period = b.dataset.period; render(); }));
+
+    async function applyPromoCode(rawCode, { silentEmpty = false, recordVisit = false } = {}) {
+      const code = String(rawCode || '').trim().toUpperCase();
+      const msg = $('promoMsg');
+      if (!code) {
+        activePromo = null;
+        msg.className = 'promo-msg';
+        msg.textContent = silentEmpty ? '' : 'Промокод сброшен.';
+        try { localStorage.removeItem('skillcue_ref'); } catch (e) {}
+        render();
+        return;
+      }
+      $('promoBtn').disabled = true;
+      try {
+        const q = new URLSearchParams({ code, plan, period });
+        const res = await fetch('/gateway/promo/validate?' + q.toString());
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.valid) {
+          activePromo = null;
+          msg.className = 'promo-msg err';
+          msg.textContent = 'Промокод «' + code + '» не найден или не действует.';
+          render();
+          return;
+        }
+        activePromo = data;
+        $('promo').value = data.code;
+        msg.className = 'promo-msg ok';
+        msg.textContent = data.discountPercent > 0
+          ? 'Промокод ' + data.code + ' применён: скидка ' + data.discountPercent + '%'
+          : 'Реферальный код ' + data.code + ' применён';
+        try { localStorage.setItem('skillcue_ref', data.code); } catch (e) {}
+        if (recordVisit) {
+          try {
+            const vk = 'skillcue_ref_visited_' + data.code;
+            if (!sessionStorage.getItem(vk)) {
+              sessionStorage.setItem(vk, '1');
+              fetch('/gateway/promo/visit', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ code: data.code }),
+              }).catch(() => {});
+            }
+          } catch (e) {}
+        }
+        render();
+      } catch (e) {
+        msg.className = 'promo-msg err';
+        msg.textContent = 'Не удалось проверить промокод.';
+      } finally {
+        $('promoBtn').disabled = false;
+      }
+    }
+
+    $('promoBtn').addEventListener('click', () => applyPromoCode($('promo').value));
+    $('promo').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); applyPromoCode($('promo').value); }
+    });
+
     render();
+    (function initPromo() {
+      const fromUrl = (params.get('ref') || params.get('promo') || '').trim();
+      let saved = '';
+      try { saved = (localStorage.getItem('skillcue_ref') || '').trim(); } catch (e) {}
+      const initial = fromUrl || saved;
+      if (initial) {
+        $('promo').value = initial.toUpperCase();
+        applyPromoCode(initial, { silentEmpty: true, recordVisit: Boolean(fromUrl) });
+      }
+    })();
 
     const btn = $('payBtn');
     btn.addEventListener('click', async () => {
@@ -119,10 +222,12 @@
       btn.disabled = true;
       btn.textContent = 'Создаём платёж…';
       try {
+        const payload = { plan, period, email };
+        if (activePromo && activePromo.code) payload.promoCode = activePromo.code;
         const res = await fetch('/gateway/checkout', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ plan, period, email }),
+          body: JSON.stringify(payload),
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok || !data.confirmationUrl) {

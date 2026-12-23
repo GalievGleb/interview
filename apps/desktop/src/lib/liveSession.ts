@@ -228,7 +228,14 @@ export async function startLiveSession(
             if (myWs.readyState === WEBSOCKET_OPEN) myWs.send(buffer);
             handlers.onAudioFrame?.(buffer, signal, myCaptureEpoch);
           },
-          { sampleRateMode: audioMode },
+          {
+            sampleRateMode: audioMode,
+            onEnded: () => {
+              if (captureIsStale(stopped, ws, myWs, paused, captureEpoch, myCaptureEpoch)) return;
+              cleanup();
+              handlers.onError('Источник звука отключён. Проверьте устройство или разрешение и запустите запись снова.');
+            },
+          },
         );
         if (captureIsStale(stopped, ws, myWs, paused, captureEpoch, myCaptureEpoch)) {
           // Pause/stop/reconnect could happen while the OS permission dialog was open.

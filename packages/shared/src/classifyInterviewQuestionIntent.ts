@@ -42,6 +42,9 @@ const BEHAVIORAL_RE =
 const EXPERIENCE_RE =
   /(?:расскаж[а-яё]*[^.?!\n]{0,50}(?:про|о)\s+(?:(?:сво|ваш|тво)[а-яё]*\s+)?опыт|(?:ваш|твой|свой)\s+опыт|опыт\s+(?:автоматизац|работ|тестир)|на\s+каких\s+проектах|чем\s+занимал\w*\s+на\s+(?:проект|работ)|расскаж\w*\s+о\s+(?:сво\w+\s+)?(?:работ|карьер|проект)|расскаж\w*\s+(?:о\s+себе|про\s+себя)|подработк|tell\s+(?:me|us)\s+about\s+(?:yourself|your\s+(?:experience|background|career|projects?))|walk\s+me\s+through\s+your|your\s+(?:experience|background)\s+with|what\s+projects\s+have\s+you)/iu;
 
+const PERSONAL_PROJECT_RE =
+  /(?:расскаж[а-яё]*\s+(?:про|о)\s+(?:(?:последн|сво|ваш|тво)[а-яё]*\s+)?проект[а-яё]*|како[а-яё]*\s+проект[а-яё]*\s+(?:вы|ты)\s+(?:разрабатыва|разработа|дела|создава|созда)[а-яё]*|над\s+каким[а-яё]*\s+проект[а-яё]*\s+(?:вы|ты)\s+работа[а-яё]*|(?:what|which)\s+projects?\s+(?:did|have)\s+you\s+(?:develop(?:ed)?|build|built|work(?:ed)?\s+on)|tell\s+(?:me|us)\s+about\s+(?:your\s+)?(?:last|latest|most\s+recent)\s+project)/iu;
+
 const PRACTICAL_RE =
   /(?:как\s+ты\s+(?:применял\w*|использовал\w*|настраивал\w*|проверял\w*|запускал\w*|работал\w*|делал\w*|писал\w*)|ты\s+сам\w*\s+(?:настраивал\w*|делал\w*|писал\w*|использовал\w*|настраивал\w*)|сам\s+настраивал\w*|как\s+вы\s+(?:применял\w*|использовал\w*|настраивал\w*|проверял\w*|тестировал\w*|запускал\w*|работал\w*|делал\w*|писал\w*)|как\s+(?:у\s+(?:вас|тебя)|в\s+(?:ваш\w*|тво\w*)\s+(?:работ\w*|проект\w*|команд\w*|компани\w*))\s+(?:был\w*|были)\s+(?:устроен\w*|настроен\w*|организован\w*|реализован\w*)|(?:в|на)\s+(?:(?:сво[а-яё]*|ваш[а-яё]*|тво[а-яё]*)\s+)?работ[а-яё]*|на\s+проект\w*|how\s+(?:did|do|have)\s+you\s+(?:use|apply|set\s*up|configure|implement|test|work)|have\s+you\s+(?:ever\s+)?(?:used|worked\s+with|built|set\s*up)|in\s+your\s+work|on\s+your\s+project)/iu;
 
@@ -49,7 +52,7 @@ const API_TEST_TASK_RE =
   /(?:(?:как\s+)?(?:протестировать|проверить|покрыть\s+тестами|написать\s+тесты)[^\n]{0,80}(?:api|endpoint|эндпоинт|(?:get|post|put|patch|delete)\s+\/)|(?:test|write\s+tests?|test\s+cases?)[^\n]{0,80}(?:api|endpoint|(?:get|post|put|patch|delete)\s+\/))/iu;
 
 const TASK_RE =
-  /(?:напиши(?:те)?|реализуй(?:те)?|реализовать|исправь(?:те)?\s+(?:код|функц)|дополни(?:те)?\s+(?:код|функц)|что\s+(?:верн[её]т|выведет|произойд[её]т)|какой\s+(?:будет\s+)?результат|дан(?:ы|о)?\s+(?:код|выражени\w*|словар\w*)|как\s+определить\s+(?:точн[а-яё]*\s+)?порядок(?:\s+выполнения|\s+для\s+кода)?|write\s+(?:code|a\s+function|tests?)|implement\s+(?:a\s+)?(?:function|class|test)|fix\s+(?:the\s+)?code|what\s+(?:does|will)\s+.+\s+(?:return|print|output))/iu;
+  /(?:напиши(?:те)?|написать|реализуй(?:те)?|реализовать|исправь(?:те)?\s+(?:код|функц)|дополни(?:те)?\s+(?:код|функц)|что\s+(?:верн[её]т|выведет|произойд[её]т)|какой\s+(?:будет\s+)?результат|дан(?:ы|о)?\s+(?:код|выражени\w*|словар\w*)|как\s+определить\s+(?:точн[а-яё]*\s+)?порядок(?:\s+выполнения|\s+для\s+кода)?|write\s+(?:(?:a|an|the)\s+)?(?:code|function|class|decorator|sql(?:\s+query)?|query|script|tests?)\b|implement\s+(?:a\s+)?(?:function|class|test)|fix\s+(?:the\s+)?code|what\s+(?:does|will)\s+.+\s+(?:return|print|output))/iu;
 
 const COMPARISON_RE =
   /(?:чем\s+.+\s+отлича|разниц\w*|в\s+ч(?:е|ё)м\s+разниц|\bvs\.?\b|против\s+|difference\s+between|how\s+(?:is|does)\s+.+\s+differ|compare\s+|versus\s+)/iu;
@@ -175,6 +178,13 @@ export function classifyInterviewQuestionIntent(
   input: ClassifyQuestionIntentInput,
 ): AnswerStrategyResult {
   const question = (input.question || '').trim();
+  const marker = '\nУточнение кандидата:\n';
+  if (question.includes(marker)) {
+    const current = classifyInterviewQuestionIntent({
+      question: question.slice(question.lastIndexOf(marker) + marker.length),
+    });
+    if (current.questionIntent !== 'unclear') return current;
+  }
   const q = normalizeForMatch(question);
 
   if (!q) {
@@ -189,7 +199,7 @@ export function classifyInterviewQuestionIntent(
     intent = 'technical_task';
   } else if (BEHAVIORAL_RE.test(question)) {
     intent = 'behavioral';
-  } else if (EXPERIENCE_RE.test(question)) {
+  } else if (EXPERIENCE_RE.test(question) || PERSONAL_PROJECT_RE.test(question)) {
     intent = 'experience';
   } else if (PRACTICAL_RE.test(question) && !DEFINITION_RE.test(question)) {
     intent = 'practical_usage';

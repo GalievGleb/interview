@@ -19,6 +19,7 @@ export const AUDIO_SIGNAL_SAMPLE_INTERVAL_MS = 250;
 
 export interface CaptureOptions {
   sampleRateMode: AudioSampleRateMode;
+  onEnded?: () => void;
 }
 
 const isElectron = typeof window !== 'undefined' && !!window.electronAPI;
@@ -79,6 +80,7 @@ function pipeStream(
   stream: MediaStream,
   onChunk: (buffer: ArrayBuffer, signal?: AudioFrameSignal) => void,
   sampleRateMode: AudioSampleRateMode,
+  onEnded?: () => void,
 ): AudioCapture {
   const audioContext = new AudioContext();
   const nativeRate = audioContext.sampleRate;
@@ -100,17 +102,27 @@ function pipeStream(
   processor.connect(silent);
   silent.connect(audioContext.destination);
 
-  const stopTracks = () => stream.getTracks().forEach((track) => track.stop());
-
-  return {
-    stop: () => {
+  const tracks = stream.getTracks();
+  let stopped = false;
+  const stop = () => {
+      if (stopped) return;
+      stopped = true;
+      tracks.forEach((track) => track.removeEventListener?.('ended', ended));
+      processor.onaudioprocess = null;
       processor.disconnect();
       source.disconnect();
       silent.disconnect();
       void audioContext.close();
-      stopTracks();
-    },
+      tracks.forEach((track) => track.stop());
   };
+  const ended = () => {
+    if (stopped) return;
+    stop();
+    onEnded?.();
+  };
+  tracks.forEach((track) => track.addEventListener?.('ended', ended));
+  if (tracks.some((track) => track.readyState === 'ended')) ended();
+  return { stop };
 }
 
 export async function startMicCapture(
@@ -125,7 +137,7 @@ export async function startMicCapture(
   };
   if (deviceId) audio.deviceId = { ideal: deviceId };
   const stream = await navigator.mediaDevices.getUserMedia({ audio });
-  return pipeStream(stream, onChunk, opts.sampleRateMode);
+  return pipeStream(stream, onChunk, opts.sampleRateMode, opts.onEnded);
 }
 
 export async function startSystemAudioCapture(
@@ -148,7 +160,7 @@ export async function startSystemAudioCapture(
   }
 
   const audioStream = isElectron ? stream : new MediaStream(audioTracks);
-  return pipeStream(audioStream, onChunk, opts.sampleRateMode);
+  return pipeStream(audioStream, onChunk, opts.sampleRateMode, opts.onEnded);
 }
 
 export async function startCapture(

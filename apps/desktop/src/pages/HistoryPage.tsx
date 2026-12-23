@@ -37,17 +37,34 @@ export default function HistoryPage() {
   const [deleteTarget, setDeleteTarget] = useState<SessionItem | 'all' | null>(null);
   const [reportTarget, setReportTarget] = useState<SessionItem | null>(null);
   const initialLoadStartedRef = useRef(false);
+  const readGenerationRef = useRef(0);
+  const mountedRef = useRef(true);
 
   const load = useCallback(async () => {
+    const generation = ++readGenerationRef.current;
     setLoading(true);
     setError('');
     try {
-      setSessions((await api.listSessions()).sessions);
+      const result = await api.listSessions();
+      if (mountedRef.current && generation === readGenerationRef.current) {
+        setSessions(result.sessions);
+      }
     } catch (loadError) {
-      setError(loadError instanceof Error ? loadError.message : 'Не удалось загрузить интервью.');
+      if (mountedRef.current && generation === readGenerationRef.current) {
+        setError(loadError instanceof Error ? loadError.message : 'Не удалось загрузить интервью.');
+      }
     } finally {
-      setLoading(false);
+      if (mountedRef.current && generation === readGenerationRef.current) setLoading(false);
     }
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      readGenerationRef.current += 1;
+      initialLoadStartedRef.current = false;
+    };
   }, []);
 
   useEffect(() => {
@@ -75,14 +92,19 @@ export default function HistoryPage() {
   }, [query, sessions, source]);
 
   const remove = async (session: SessionItem) => {
+    readGenerationRef.current += 1;
     setDeleteTarget(null);
     setDeletingId(session.id);
     setError('');
     try {
       await api.deleteSession(session.id);
+      readGenerationRef.current += 1;
+      setLoading(false);
       setSessions((current) => current.filter((item) => item.id !== session.id));
       await refreshSessionKnowledge().catch(() => clearSessionKnowledge());
     } catch (deleteError) {
+      readGenerationRef.current += 1;
+      setLoading(false);
       setError(deleteError instanceof Error ? deleteError.message : 'Не удалось удалить интервью.');
     } finally {
       setDeletingId('');
@@ -91,14 +113,19 @@ export default function HistoryPage() {
 
   const removeAll = async () => {
     if (sessions.length === 0) return;
+    readGenerationRef.current += 1;
     setDeleteTarget(null);
     setClearing(true);
     setError('');
     try {
       await api.deleteAllSessions();
+      readGenerationRef.current += 1;
+      setLoading(false);
       clearSessionKnowledge();
       setSessions([]);
     } catch (deleteError) {
+      readGenerationRef.current += 1;
+      setLoading(false);
       setError(deleteError instanceof Error ? deleteError.message : 'Не удалось очистить историю.');
     } finally {
       setClearing(false);

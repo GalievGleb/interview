@@ -1,7 +1,7 @@
 export interface OverlayPrivacyWindow {
   isDestroyed(): boolean;
   setSkipTaskbar(skip: boolean): void;
-  setAlwaysOnTop(alwaysOnTop: boolean): void;
+  setAlwaysOnTop(alwaysOnTop: boolean, level?: 'pop-up-menu'): void;
   setContentProtection(enable: boolean): void;
   show(): void;
   showInactive(): void;
@@ -23,7 +23,10 @@ export function enforceOverlayWindowPrivacy(
 ): boolean {
   if (window.isDestroyed()) return false;
   window.setSkipTaskbar(true);
-  window.setAlwaysOnTop(true);
+  // Electron's default Windows topmost call can remain non-topmost; keep the
+  // default one-argument call unchanged on macOS/Linux.
+  if (process.platform === 'win32') window.setAlwaysOnTop(true, 'pop-up-menu');
+  else window.setAlwaysOnTop(true);
   window.setContentProtection(contentProtected);
   return true;
 }

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../lib/api';
+import { useBuildChannel } from '../lib/buildChannel';
 import { CrossChannelEchoGate } from '../lib/crossChannelEcho';
 import { LiveAnswerMemory, CANDIDATE_SOURCES_EPOCH_KEY } from '../lib/liveAnswerMemory';
 import { decideAnswerAction } from '../lib/liveAnswerMachine';
@@ -75,6 +76,7 @@ import {
   LiveSourceHealth,
   SYSTEM_NO_SIGNAL_WARNING,
   type LiveSourceHealthResult,
+  type LiveSourceHealthWarning,
   withAudioSource,
 } from '../lib/liveSourceHealth';
 import {
@@ -147,6 +149,7 @@ interface AnswerRequest {
   displayQuestion?: string;
   preservePreviousTopic?: boolean;
   taskContextUpdate?: {
+    contentSensitive?: boolean;
     rootQuestion: string;
     currentQuestion: string;
   };
@@ -305,7 +308,7 @@ export function useLiveCopilot() {
   const [error, setError] = useState('');
   const [reconnecting, setReconnecting] = useState<string | null>(null);
   const [sourceHealthWarning, setSourceHealthWarning] = useState<
-    typeof SYSTEM_NO_SIGNAL_WARNING | null
+    LiveSourceHealthWarning | null
   >(null);
   const [sttDebug, setSttDebug] = useState<SttDebugInfo | null>(null);
   const [sessionId, setSessionId] = useState<string | null>(null);
@@ -317,8 +320,14 @@ export function useLiveCopilot() {
   }, [sttDebug]);
 
   const sessionRef = useRef<string | null>(null);
+  const startupGenerationRef = useRef(0);
+  const [starting, setStarting] = useState(false);
   const candidateContextRef = useRef('');
   const liveAnswerMemoryRef = useRef(new LiveAnswerMemory());
+  const buildChannel = useBuildChannel();
+  useEffect(() => {
+    liveAnswerMemoryRef.current.setCapacity((buildChannel === 'alpha' || buildChannel === 'stable') && window.electronAPI?.platform === 'win32' ? 10 : 2);
+  }, [buildChannel]);
   const candidateContextLoadRef = useRef<Promise<void> | null>(null);
   const reusedSessionRef = useRef(false);
   const liveRef = useRef<LiveEntry[]>([]);
@@ -351,6 +360,7 @@ export function useLiveCopilot() {
   const knowledgeMetaRef = useRef<CopilotAnswerPipeline['knowledge'] | null>(null);
   const queuedAnswerRef = useRef<QueuedAnswerRequest | null>(null);
   const lastPersistedTranscriptRef = useRef<Record<string, string>>({});
+  const lastAcceptedTranscriptRef = useRef<Record<string, string>>({});
   const transcriptWriteQueueRef = useRef(new SessionTranscriptWriteQueue());
   const forcedFinalLedgerRef = useRef(new ForcedFinalMetadataLedger());
   const pendingTriggerSequenceRef = useRef<number | null>(null);
@@ -464,7 +474,7 @@ export function useLiveCopilot() {
       debugRef.current.event(
         'source_warning',
         withAudioSource('system', {
-          reason: SYSTEM_NO_SIGNAL_WARNING,
+          reason: result.warning ?? SYSTEM_NO_SIGNAL_WARNING,
           meta: { nonFatal: true },
         }),
       );
@@ -602,12 +612,15 @@ export function useLiveCopilot() {
     question: string;
     answer: string;
     continuesPrevious: boolean;
+    contentSensitive?: boolean;
   }) => {
+    if (!input.continuesPrevious) liveAnswerMemoryRef.current.reset();
     activeScreenTaskContextRef.current.publishScreenResult(input);
     screenTaskAvailableRef.current = true;
   }, []);
 
   const clearScreenTaskContext = useCallback(() => {
+    liveAnswerMemoryRef.current.reset();
     activeScreenTaskContextRef.current.clear();
     screenTaskAvailableRef.current = false;
   }, []);
@@ -680,7 +693,7 @@ export function useLiveCopilot() {
       if (changed) enqueueDiagnosticsSnapshot();
       return changed;
     },
-    done: (id: string, result: { answer: string; model?: string; modelSource?: string }) => {
+    done: (id: string, result: Parameters<ScreenAssistDiagnostics['done']>[1]) => {
       const changed = screenAssistDiagnosticsRef.current.done(id, result);
       if (changed) enqueueDiagnosticsSnapshot();
       return changed;
@@ -705,11 +718,15 @@ export function useLiveCopilot() {
   const persistTranscriptLine = useCallback((text: string, speaker: Speaker) => {
     const sid = sessionRef.current;
     if (!sid) return;
-    if (lastPersistedTranscriptRef.current[speaker] === text) return;
-    lastPersistedTranscriptRef.current[speaker] = text;
+    if (lastAcceptedTranscriptRef.current[speaker] === text) return;
+    lastAcceptedTranscriptRef.current[speaker] = text;
+    const writeId = crypto.randomUUID();
     hasSessionContentRef.current = true;
     void transcriptWriteQueueRef.current.enqueue(sid, async () => {
-      await api.addTranscript(sid, speaker, text);
+      await api.addTranscript(sid, speaker, text, writeId);
+      if (sessionRef.current === sid) lastPersistedTranscriptRef.current[speaker] = text;
+    }).catch(() => {
+      if (sessionRef.current === sid) setError('Не удалось сохранить транскрипт. Повторите завершение сессии.');
     });
   }, []);
 
@@ -833,7 +850,7 @@ export function useLiveCopilot() {
           setSessionId(null);
         }
       } catch (reason) {
-        setError('Не удалось сохранить диагностику сессии. Повторите завершение.');
+        setError('Не удалось сохранить транскрипт или диагностику сессии. Повторите завершение.');
         throw reason;
       }
     })();
@@ -908,9 +925,12 @@ export function useLiveCopilot() {
           resetPreviousTopic: prepared.followUp.resetPreviousTopic,
           requiresScreenContext: requestRequiresScreenContext,
         });
-    if (prepared.followUp.resetPreviousTopic && !requestRequiresScreenContext) {
+    if (!request.preservePreviousTopic && prepared.followUp.resetPreviousTopic && !requestRequiresScreenContext) {
       screenTaskAvailableRef.current = false;
+      liveAnswerMemoryRef.current.reset();
     }
+    const contentSensitive = Boolean(requestTaskContextUpdate?.contentSensitive
+      || requestActiveScreenTask?.contentSensitive || liveAnswerMemoryRef.current.hasSensitiveContext());
     const displayQuestion = request.displayQuestion?.trim() || q;
     streamLockRef.current = true;
     lastQuestionRef.current = q;
@@ -980,6 +1000,7 @@ export function useLiveCopilot() {
       syncForceSnapshot();
     }
     debugRef.current.event('answer_started', {
+      contentSensitive,
       text: q,
       meta: { sttLatencyMs: requestStt?.speechEndToFinalMs ?? requestTimings?.speechEndToFinalMs },
     });
@@ -1008,6 +1029,7 @@ export function useLiveCopilot() {
     ) => {
       hasSessionContentRef.current = true;
       const entry: CopilotAnswerEntry = {
+        ...(contentSensitive ? { contentSensitive: true } : {}),
         id: answerId || crypto.randomUUID(),
         question: displayQuestion,
         spoken: text,
@@ -1065,11 +1087,26 @@ export function useLiveCopilot() {
           setStreamText(preserveCode ? accumulated : sanitizeLiveAnswer(accumulated));
           setSuggestLoading(false);
         },
-        onDone: (spoken: string, answerId?: string, responseMeta?: { model?: string; modelSource?: string; completed?: boolean }) => {
+        onDone: (spoken: string, answerId?: string, responseMeta?: { model?: string; modelSource?: string; completed?: boolean; deliveryContractVersion?: 1 }) => {
           if (gen !== streamGenRef.current) return;
           streamLockRef.current = false;
           setStreaming(false);
           setSuggestLoading(false);
+          if (responseMeta?.deliveryContractVersion === 1 && responseMeta.completed !== true) {
+            // Retain explicitly allowed prose for display only. It cannot settle a task,
+            // deduplicate a retry, update complete-answer memory, or enter history.
+            if (requestForceGeneration != null
+              && forceCoordinatorRef.current.setPhase(requestForceGeneration, 'error')) syncForceSnapshot();
+            if (requestTaskContextUpdate) {
+              activeScreenTaskContextRef.current.settleCandidateStream({
+                completed: false, ...requestTaskContextUpdate, answer: spoken || accumulated,
+              });
+            }
+            setStreamText(spoken || accumulated);
+            debugRef.current.event('answer_blocked', { reason: 'incomplete_delivery' });
+            runQueuedAnswer();
+            return;
+          }
           if (
             requestForceGeneration != null &&
             completeForcedAnswerStream(forceCoordinatorRef.current, requestForceGeneration)
@@ -1084,13 +1121,14 @@ export function useLiveCopilot() {
             ['technical_task', 'api_test_task'].includes(prepared.answerStrategy.questionIntent) || rawAnswer.includes('```');
           const text = preserveCode ? rawAnswer : trimSpokenAnswer(sanitizeLiveAnswer(rawAnswer));
           if (sessionRef.current) {
-            liveAnswerMemoryRef.current.complete(memoryEpoch, q, text, responseMeta?.completed === true);
+            liveAnswerMemoryRef.current.complete(memoryEpoch, q, text, responseMeta?.completed === true, contentSensitive);
           }
           if (requestTaskContextUpdate && text) {
             activeScreenTaskContextRef.current.settleCandidateStream({
               completed: true,
               ...requestTaskContextUpdate,
               answer: text,
+              contentSensitive,
             });
           }
           const debugSnapshot = sttDebugRef.current;
@@ -1117,6 +1155,7 @@ export function useLiveCopilot() {
             }),
           );
           debugRef.current.event('answer_done', {
+            contentSensitive,
             text,
             meta: { sttLatencyMs: latency.sttLatencyMs, llmLatencyMs: latency.llmLatencyMs },
           });
@@ -1138,8 +1177,9 @@ export function useLiveCopilot() {
           pushHistory(text, answerId, pipeline, latency);
           runQueuedAnswer();
         },
-        onError: (msg) => {
+        onError: (msg, failureMeta) => {
           if (gen !== streamGenRef.current) return;
+          const deliveryRejected = failureMeta?.deliveryRequired === true || failureMeta?.reason === 'incomplete_response';
           streamLockRef.current = false;
           setStreaming(false);
           setSuggestLoading(false);
@@ -1147,18 +1187,20 @@ export function useLiveCopilot() {
             requestForceGeneration != null &&
             forceCoordinatorRef.current.setPhase(
               requestForceGeneration,
-              requestTaskContextUpdate ? 'error' : accumulated ? 'done' : 'error',
+              deliveryRejected || requestTaskContextUpdate ? 'error' : accumulated ? 'done' : 'error',
             )
           ) {
             syncForceSnapshot();
           }
-          debugRef.current.event('error', { reason: msg, text: q });
-          if (requestTaskContextUpdate) {
-            activeScreenTaskContextRef.current.settleCandidateStream({
-              completed: false,
-              ...requestTaskContextUpdate,
-              answer: accumulated,
-            });
+          debugRef.current.event('error', { reason: msg, text: q, contentSensitive });
+          if (deliveryRejected || requestTaskContextUpdate) {
+            if (requestTaskContextUpdate) {
+              activeScreenTaskContextRef.current.settleCandidateStream({
+                completed: false,
+                ...requestTaskContextUpdate,
+                answer: accumulated,
+              });
+            }
             setStreamText('');
             setCurrentQuestion('');
             setError(msg);
@@ -1348,7 +1390,7 @@ export function useLiveCopilot() {
       presentation?: {
         displayQuestion: string;
         preservePreviousTopic: boolean;
-        taskContextUpdate?: { rootQuestion: string; currentQuestion: string };
+        taskContextUpdate?: { rootQuestion: string; currentQuestion: string; contentSensitive?: boolean };
       },
     ) => {
       const t = text.trim();
@@ -1441,6 +1483,7 @@ export function useLiveCopilot() {
               displayQuestion: request.displayQuestion,
               preservePreviousTopic: true,
               taskContextUpdate: {
+                contentSensitive: request.contentSensitive,
                 rootQuestion: request.taskRootQuestion,
                 currentQuestion: request.taskCurrentQuestion,
               },
@@ -1978,10 +2021,16 @@ export function useLiveCopilot() {
       stt: SttSessionOptions = {},
       link: LiveSessionLink = {},
     ): Promise<string | null> => {
+      const startupGeneration = ++startupGenerationRef.current;
+      const ownsStart = () => startupGenerationRef.current === startupGeneration;
+      setStarting(true);
+      try {
       resetLiveMemory();
       try {
         if (endingSessionRef.current) await endingSessionRef.current;
+        if (!ownsStart()) return null;
         if (sessionRef.current) await endInterviewSession();
+        if (!ownsStart()) return null;
       } catch {
         return null;
       }
@@ -2024,6 +2073,7 @@ export function useLiveCopilot() {
       queuedAnswerRef.current = null;
       hasSessionContentRef.current = false;
       lastPersistedTranscriptRef.current = {};
+      lastAcceptedTranscriptRef.current = {};
       resetForceCoordinator();
       speechActivityRef.current.reset();
       sourceHealthRef.current = new LiveSourceHealth(sources);
@@ -2036,13 +2086,16 @@ export function useLiveCopilot() {
         let nextSessionId = '';
         if (link.sessionId) {
           const existing = await api.getSession(link.sessionId);
-          if (diagnosticsEpochRef.current !== diagnosticsEpoch) return null;
+          if (!ownsStart()) return null;
           nextSessionId = existing.id;
           diagnosticsBaseRef.current = existing.diagnostics ?? null;
           reusedSessionRef.current = true;
         } else {
           const created = await api.createSession('interview', link.title);
-          if (diagnosticsEpochRef.current !== diagnosticsEpoch) return null;
+          if (!ownsStart()) {
+            await api.deleteSession(created.id);
+            return null;
+          }
           nextSessionId = created.id;
           reusedSessionRef.current = false;
         }
@@ -2051,15 +2104,20 @@ export function useLiveCopilot() {
         setSessionId(nextSessionId);
         setSessionStartedAt(Date.now());
       } catch {
+        if (!ownsStart()) return null;
         try {
           const created = await api.createSession('interview', link.title);
-          if (diagnosticsEpochRef.current !== diagnosticsEpoch) return null;
+          if (!ownsStart()) {
+            await api.deleteSession(created.id);
+            return null;
+          }
           sessionRef.current = created.id;
           diagnosticsWriterRef.current.activate(diagnosticsEpoch, created.id);
           setSessionId(created.id);
           setSessionStartedAt(Date.now());
           reusedSessionRef.current = false;
         } catch {
+          if (!ownsStart()) return null;
           sessionRef.current = null;
           reusedSessionRef.current = false;
         }
@@ -2075,10 +2133,10 @@ export function useLiveCopilot() {
         const live = await startLiveSession(
           {
             onTranscript: (text, isFinal, _speechFinal, metadata) => {
-              if (diagnosticsEpochRef.current !== diagnosticsEpoch) return;
+              if (!ownsStart()) return;
               if (isFinal) speechActivityRef.current.finished(source);
               const deliver = () => {
-                if (diagnosticsEpochRef.current !== diagnosticsEpoch) return;
+                if (!ownsStart()) return;
                 const trimmed = text.trim();
                 if (!trimmed) return;
                 const forceRequestId = metadata?.forceRequestId;
@@ -2190,6 +2248,7 @@ export function useLiveCopilot() {
               }
             },
             onSpeechStarted: (captureEpoch) => {
+              if (!ownsStart()) return;
               speechActivityRef.current.started(source);
               timeoutScreenPartialRef.current.clearCandidate(source);
               updateSourceHealth(
@@ -2210,6 +2269,7 @@ export function useLiveCopilot() {
               );
             },
             onReady: (info) => {
+              if (!ownsStart()) return;
               sttMetaRef.current = {
                 engine: info.engine,
                 model: info.model,
@@ -2225,6 +2285,7 @@ export function useLiveCopilot() {
               }));
             },
             onCaptureReady: ({ capturedAtMs, captureEpoch }) => {
+              if (!ownsStart()) return;
               timeoutScreenPartialRef.current.clearCandidate(source);
               updateSourceHealth(
                 sourceHealthRef.current.markCaptureReady(
@@ -2241,6 +2302,7 @@ export function useLiveCopilot() {
               );
             },
             onAudioFrame: (buffer, signal, captureEpoch) => {
+              if (!ownsStart()) return;
               // Record the trigger speaker's mic so the debug WAV is the user's voice.
               if (speaker === triggerSpeakerRef.current) debugRef.current.audioFrame(buffer);
               if (signal) {
@@ -2250,6 +2312,7 @@ export function useLiveCopilot() {
               }
             },
             onUtteranceEnd: (timings, forceRequestId) => {
+              if (!ownsStart()) return;
               // Только триггерный канал (интервьюер при mic+system) завершает
               // вопрос — конец собственной реплики кандидата не должен
               // форсировать flush чужого буфера.
@@ -2262,6 +2325,7 @@ export function useLiveCopilot() {
               if (timings) serverTimingsRef.current = timings;
             },
             onLowQuality: (text, _reason, forceRequestId, metadata) => {
+              if (!ownsStart()) return;
               // Server quality gate rejected this utterance — keep listening,
               // never call the LLM with garbage. (Server logs the reason.)
               serverTimingsRef.current = null;
@@ -2300,6 +2364,7 @@ export function useLiveCopilot() {
               });
             },
             onForceEmpty: (forceRequestId) => {
+              if (!ownsStart()) return;
               if (!forceRequestId) return;
               const decision = forceCoordinatorRef.current.acceptEmpty(forceRequestId);
               dispatchAcceptedForceDecision(decision);
@@ -2315,10 +2380,12 @@ export function useLiveCopilot() {
               }
             },
             onTurnResumed: () => {
+              if (!ownsStart()) return;
               lastFlushSpeakerRef.current = speaker === 'other' ? 'interviewer' : 'me';
               cancelPendingQuestion();
             },
             onReconnecting: (attempt, maxAttempts) => {
+              if (!ownsStart()) return;
               updateSourceHealth(sourceHealthRef.current.markCapturePending(source));
               setReconnecting(
                 `${label}: ${t('live.reconnectLost')} (${attempt}/${maxAttempts})`,
@@ -2328,6 +2395,7 @@ export function useLiveCopilot() {
               }));
             },
             onReconnected: () => {
+              if (!ownsStart()) return;
               setReconnecting(null);
               debugRef.current.event(
                 'ready',
@@ -2335,6 +2403,7 @@ export function useLiveCopilot() {
               );
             },
             onError: (msg) => {
+              if (!ownsStart()) return;
               setReconnecting(null);
               debugRef.current.event('error', withAudioSource(source, { reason: msg }));
               const remainingSources = liveRef.current
@@ -2346,6 +2415,7 @@ export function useLiveCopilot() {
               );
             },
             onRecoverableError: (msg) => {
+              if (!ownsStart()) return;
               setReconnecting(null);
               speechActivityRef.current.finished(source);
               // A single upstream STT hiccup is not a failed answer. Keep the
@@ -2358,6 +2428,7 @@ export function useLiveCopilot() {
               );
             },
             onClose: () => {
+              if (!ownsStart()) return;
               if (liveRef.current.some((e) => e.source === source)) {
                 debugRef.current.event(
                   'error',
@@ -2375,7 +2446,7 @@ export function useLiveCopilot() {
             audioSampleRate: stt.audioSampleRate,
           },
         );
-        if (diagnosticsEpochRef.current !== diagnosticsEpoch) {
+        if (!ownsStart()) {
           live.stop();
           return;
         }
@@ -2387,7 +2458,7 @@ export function useLiveCopilot() {
         if (sources.mic) tasks.push(startOne('mic', 'me'));
         if (sources.system) tasks.push(startOne('system', 'other'));
         await Promise.all(tasks);
-        if (diagnosticsEpochRef.current !== diagnosticsEpoch) return null;
+        if (!ownsStart()) return null;
         if (liveRef.current.length > 0) {
           setActive(true);
         } else {
@@ -2395,12 +2466,20 @@ export function useLiveCopilot() {
           await endInterviewSession();
         }
       } catch (err) {
+        if (!ownsStart()) return null;
+        // Promise.all can reject while another source is still acquiring.
+        // Its late completion must close itself, never join this failed start.
+        startupGenerationRef.current += 1;
+        setStarting(false);
         setError(err instanceof Error ? err.message : t('live.startFailed'));
         liveRef.current.forEach((e) => e.session.stop());
         liveRef.current = [];
         await endInterviewSession();
       }
-      return sessionRef.current;
+      return ownsStart() ? sessionRef.current : null;
+      } finally {
+        if (ownsStart()) setStarting(false);
+      }
     },
     // The two speech-final helpers deliberately remain disconnected from STT callbacks:
     // keeping them in this closure makes accidental reactivation visible to the behavior test.
@@ -2434,6 +2513,9 @@ export function useLiveCopilot() {
   }, [active, paused]);
 
   const stop = useCallback(async () => {
+    echoGateRef.current.finish();
+    startupGenerationRef.current += 1;
+    setStarting(false);
     resetLiveMemory();
     if (finalDebounceRef.current) clearTimeout(finalDebounceRef.current);
     clearSourceHealthTimer();
@@ -2457,8 +2539,10 @@ export function useLiveCopilot() {
         await endInterviewSession();
       } catch {
         // Keep the durable session ID and diagnostics in memory for an explicit retry.
+        return false;
       }
     }
+    return true;
   }, [clearSourceHealthTimer, endInterviewSession, resetForceCoordinator, resetLiveMemory]);
 
   // Уход со страницы во время записи обязан выключить микрофон и закрыть сокеты —
@@ -2571,6 +2655,7 @@ export function useLiveCopilot() {
 
   return {
     active,
+    starting,
     paused,
     lines,
     answerHistory,

@@ -13,6 +13,8 @@ import {
   Headers,
   HttpCode,
   HttpException,
+  Optional,
+  Param,
   Post,
   Query,
   Req,
@@ -24,9 +26,10 @@ import {
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { Request, Response } from 'express';
-import { IsEmail, IsIn, IsInt, IsOptional, IsString, Min } from 'class-validator';
+import { IsBoolean, IsEmail, IsIn, IsInt, IsOptional, IsString, Max, Min } from 'class-validator';
 import { GatewayService } from './gateway.service';
 import { BillingService } from './billing.service';
+import { PromoService } from './promo.service';
 import { mintLicenseKey } from './license.util';
 import { GatewaySttQuotaService } from './gateway-stt-quota.util';
 import {
@@ -76,6 +79,35 @@ class CheckoutDto {
 
   @IsEmail()
   email!: string;
+
+  @IsOptional()
+  @IsString()
+  promoCode?: string;
+}
+
+class CreatePromoDto {
+  @IsString()
+  code!: string;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(90)
+  discountPercent?: number;
+
+  @IsOptional()
+  @IsString()
+  note?: string;
+}
+
+class TogglePromoDto {
+  @IsBoolean()
+  active!: boolean;
+}
+
+class VisitPromoDto {
+  @IsString()
+  code!: string;
 }
 
 @Controller()
@@ -86,7 +118,18 @@ export class GatewayController {
     private readonly stt: GatewaySttService,
     private readonly sttQuota: GatewaySttQuotaService,
     private readonly tts: GatewayTtsService,
+    @Optional() private readonly promos?: PromoService,
   ) {}
+
+  private requirePromos(): PromoService {
+    if (!this.promos) {
+      throw new HttpException(
+        { error: { message: 'Promo service is unavailable', code: 'promo_unavailable' } },
+        503,
+      );
+    }
+    return this.promos;
+  }
 
   @Get('health')
   async health() {
@@ -365,12 +408,80 @@ export class GatewayController {
     return { key, email: dto.email, plan: dto.plan ?? 'max' };
   }
 
+  // ---- Промокоды и реферальные ссылки --------------------------------------
+
+  /** Проверка промокода на pay.html (возвращает скидку и итоговую цену). */
+  @Get('gateway/promo/validate')
+  async validatePromo(
+    @Query('code') code: string,
+    @Query('plan') plan: string,
+    @Query('period') period: string,
+  ) {
+    const safePlan = plan === 'basic' ? 'basic' : 'max';
+    const safePeriod = period === 'yearly' ? 'yearly' : 'monthly';
+    return this.requirePromos().validateForPlan(code, safePlan, safePeriod);
+  }
+
+  /** Учёт перехода по реферальной ссылке (?ref=CODE). */
+  @Post('gateway/promo/visit')
+  @HttpCode(200)
+  async visitPromo(@Body() dto: VisitPromoDto) {
+    const counted = await this.requirePromos().recordVisit(dto.code);
+    return { ok: true, counted };
+  }
+
+  /** Список всех промокодов со статистикой (для Telegram-бота админа). */
+  @Get('gateway/admin/promos')
+  async listPromos(@Headers('x-admin-secret') adminSecret: string | undefined) {
+    this.requireAdmin(adminSecret);
+    return { promos: await this.requirePromos().list() };
+  }
+
+  /** Создать новый промокод (по умолчанию скидка 10%). */
+  @Post('gateway/admin/promos')
+  async createPromo(
+    @Headers('x-admin-secret') adminSecret: string | undefined,
+    @Body() dto: CreatePromoDto,
+  ) {
+    this.requireAdmin(adminSecret);
+    return this.requirePromos().create(dto);
+  }
+
+  /** Подробная статистика по конкретному промокоду. */
+  @Get('gateway/admin/promos/:code')
+  async getPromo(
+    @Headers('x-admin-secret') adminSecret: string | undefined,
+    @Param('code') code: string,
+  ) {
+    this.requireAdmin(adminSecret);
+    const promo = await this.requirePromos().get(code);
+    if (!promo) {
+      throw new HttpException(
+        { error: { message: 'Промокод не найден', code: 'promo_not_found' } },
+        404,
+      );
+    }
+    return promo;
+  }
+
+  /** Включить или выключить промокод. */
+  @Post('gateway/admin/promos/:code/toggle')
+  @HttpCode(200)
+  async togglePromo(
+    @Headers('x-admin-secret') adminSecret: string | undefined,
+    @Param('code') code: string,
+    @Body() dto: TogglePromoDto,
+  ) {
+    this.requireAdmin(adminSecret);
+    return this.requirePromos().setActive(code, dto.active);
+  }
+
   // ---- Оплата ЮKassa --------------------------------------------------------
 
   /** Создать платёж и вернуть ссылку на оплату (редирект на ЮKassa). */
   @Post('gateway/checkout')
   async checkout(@Body() dto: CheckoutDto) {
-    return this.billing.createCheckout(dto.plan, dto.period, dto.email);
+    return this.billing.createCheckout(dto.plan, dto.period, dto.email, dto.promoCode);
   }
 
   /** Вебхук ЮKassa. Всегда отвечаем 200, чтобы не ловить бесконечные ретраи. */

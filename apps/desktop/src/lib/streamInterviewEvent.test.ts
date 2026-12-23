@@ -26,6 +26,9 @@ describe('parseInterviewStreamEvent', () => {
     expect(parseInterviewStreamEvent('{broken')).toBeNull();
     expect(parseInterviewStreamEvent(JSON.stringify({ type: 'mystery' }))).toBeNull();
   });
+  it.each([{ type: 'done', spoken: 42 }, { type: 'done' }])('preserves legacy optional terminal normalization for %j', (terminal) => {
+    expect(parseInterviewStreamEvent(JSON.stringify(terminal))).toEqual({ type: 'done' });
+  });
 
   it('turns a terminal provider stream failure into a visible request error', () => {
     const event = parseInterviewStreamEvent(JSON.stringify({
@@ -36,7 +39,14 @@ describe('parseInterviewStreamEvent', () => {
 
     expect(event).toEqual({
       type: 'error',
+      reason: 'provider_error',
       message: 'Модели временно недоступны. Повторите вопрос.',
     });
+  });
+
+  it('preserves the typed code-delivery rejection independently of message text', () => {
+    expect(parseInterviewStreamEvent(JSON.stringify({
+      type: 'stream_failed', reason: 'incomplete_response', message: 'Delivery rejected',
+    }))).toEqual({ type: 'error', reason: 'incomplete_response', message: 'Delivery rejected' });
   });
 });

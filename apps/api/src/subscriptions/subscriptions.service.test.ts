@@ -110,7 +110,8 @@ test('subscription activation lock casts PostgreSQL void result to text', async 
 
 test('issues a 24-hour managed license for an active account subscription', async () => {
   const keys = rawKeyPair();
-  const currentPeriodEnd = new Date(Date.now() + 30 * 86_400_000);
+  const now = new Date(Math.floor(Date.now() / 1000) * 1000);
+  const currentPeriodEnd = new Date(now.getTime() + 30 * 86_400_000);
   const prisma = {
     user: {
       findUnique: async () => ({
@@ -122,7 +123,7 @@ test('issues a 24-hour managed license for an active account subscription', asyn
   };
   const service = new SubscriptionsService(prisma as never, {
     privateKeyHex: keys.privateKeyHex,
-    now: () => new Date('2026-09-13T12:00:00.000Z'),
+    now: () => now,
   });
 
   const result = await service.getManagedLicense('user-1');
@@ -135,8 +136,20 @@ test('issues a 24-hour managed license for an active account subscription', asyn
   assert.equal(verified?.payload.plan, 'max');
   assert.equal(verified?.payload.source, 'account');
   assert.equal(verified?.payload.account_id, 'user-1');
-  assert.equal(verified?.payload.tokens_month, 2_000_000);
-  assert.equal(result.expiresAt, '2026-09-14T12:00:00.000Z');
+  assert.equal(verified?.payload.tokens_month, 20_000_000);
+  assert.equal(new Date(result.expiresAt!).getTime() - now.getTime(), 86_400_000);
+});
+
+test('signs the advertised Basic monthly budget into the managed entitlement', async () => {
+  const keys = rawKeyPair();
+  const now = new Date();
+  const prisma = { user: { findUnique: async () => ({
+    id: 'user-basic', email: 'basic@example.com',
+    subscription: { plan: 'BASIC', status: 'ACTIVE', currentPeriodEnd: new Date(now.getTime() + 86400000) },
+  }) } };
+  const service = new SubscriptionsService(prisma as never, { privateKeyHex: keys.privateKeyHex, now: () => now });
+  const result = await service.getManagedLicense('user-basic');
+  assert.equal(verifyLicenseKey(result.key!, keys.publicKeyHex)?.budget, 5_000_000);
 });
 
 test('does not issue a managed license for an expired subscription', async () => {

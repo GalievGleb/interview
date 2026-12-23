@@ -10,7 +10,7 @@ from app.core.errors import AppError
 from app.db.models import AppMeta
 from app.db.session import get_db
 from app.services.license import verify_license_key
-from app.services.quota import current_entitlements
+from app.services.quota import current_entitlements, migrate_legacy_usage
 
 router = APIRouter(prefix="/license", tags=["license"])
 
@@ -64,6 +64,7 @@ def activate_managed_license(payload: ActivatePayload, db: Session = Depends(get
             400,
             "invalid_managed_license",
         )
+    migrate_legacy_usage(db)
     _set_meta(db, _MANAGED_LICENSE_KEY, payload.key.strip())
     _set_meta(db, _MANAGED_LICENSE_EMAIL, str(info.get("email", "")))
     db.commit()
@@ -75,6 +76,7 @@ def activate_managed_license(payload: ActivatePayload, db: Session = Depends(get
 
 @router.delete("/managed")
 def deactivate_managed_license(db: Session = Depends(get_db)) -> dict:
+    migrate_legacy_usage(db)
     for key in (_MANAGED_LICENSE_KEY, _MANAGED_LICENSE_EMAIL):
         row = db.get(AppMeta, key)
         if row is not None:

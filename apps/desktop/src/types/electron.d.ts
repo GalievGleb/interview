@@ -384,6 +384,12 @@ export interface AccountDevice {
 }
 
 export interface ElectronAPI {
+  browserTask?: {
+    status: () => Promise<{ connected: boolean; registration: 'ready' | 'conflict' | 'unavailable' }>;
+    openExtensionFolder: () => Promise<void>;
+    disconnect: () => Promise<void>;
+    cancelCapture: () => Promise<void>;
+  };
   platform?: 'darwin' | 'win32' | 'linux';
   getApiUrl: () => Promise<string>;
   getApiToken?: () => Promise<string>;
@@ -406,6 +412,7 @@ export interface ElectronAPI {
   account?: {
     getState: () => Promise<AccountState>;
     refresh: () => Promise<AccountState>;
+    importLicense: (key: string) => Promise<AccountState>;
     googleLogin: () => Promise<AccountState>;
     register: (email: string, password: string) => Promise<{ verificationRequired: true; email: string }>;
     verifyEmail: (email: string, code: string) => Promise<AccountState>;
@@ -434,6 +441,8 @@ export interface ElectronAPI {
       fileCount?: number;
       rendererKeyCount?: number;
     }>;
+    prepare: (token: string) => Promise<{ rendererStorage: Record<string, string> }>;
+    cancel: (token: string) => Promise<{ canceled: true }>;
     apply: (token: string, rendererStorage: Record<string, string>) => Promise<{
       rollbackPath: string;
       rendererStorage: Record<string, string>;
@@ -545,6 +554,7 @@ export interface ElectronAPI {
     hide: () => Promise<void>;
     openApp?: () => Promise<void>;
     captureScreen?: () => Promise<string>;
+    captureScreenDetailed?: () => Promise<import('../lib/screenCaptureBundle').ScreenCaptureBundle>;
     openSettings?: (section?: string) => Promise<void>;
     openSessionAnalysis?: (sessionId: string) => Promise<void>;
     setContentProtection: (enable: boolean) => Promise<void>;

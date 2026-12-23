@@ -374,10 +374,10 @@
   </main>
 
   <aside class="release-note" id="downloads" aria-label="Доступность и загрузки">
-    <p>SkillCue — MVP на стадии активной разработки. Облачное распознавание речи выполняется через OpenAI; пробное собеседование доступно без оплаты. Ответственное использование — ответственность кандидата. На Mac при первом запуске может потребоваться ручное разрешение: <a href="https://github.com/GalievGleb/SkillCue/releases/tag/v0.1.16">инструкция для установки 0.1.16</a>.</p>
+    <p>SkillCue — MVP на стадии активной разработки. Облачное распознавание речи выполняется через OpenAI; пробное собеседование доступно без оплаты. Ответственное использование — ответственность кандидата. На Mac при первом запуске может потребоваться ручное разрешение: <a href="https://github.com/adelinaa1997-a11y/SkillCue/releases/tag/v0.1.16">инструкция для установки 0.1.16</a>.</p>
     <nav aria-label="Выберите версию SkillCue для Mac">
-      <a href="https://github.com/GalievGleb/SkillCue/releases/download/v0.1.16/SkillCue-macOS-arm64.dmg">Mac Apple Silicon (M1+) · 0.1.16</a>
-      <a href="https://github.com/GalievGleb/SkillCue/releases/download/v0.1.15/SkillCue-macOS-x64.dmg">Mac Intel · 0.1.15</a>
+      <a href="https://github.com/adelinaa1997-a11y/SkillCue/releases/download/v0.1.16/SkillCue-macOS-arm64.dmg">Mac Apple Silicon (M1+) · 0.1.16</a>
+      <a href="https://github.com/adelinaa1997-a11y/SkillCue/releases/download/v0.1.15/SkillCue-macOS-x64.dmg">Mac Intel · 0.1.15</a>
     </nav>
   </aside>
 
@@ -387,5 +387,37 @@
   </footer>
 
   <script type="module" src="/assets/landing.js?v=20260924-mac016"></script>
+  <!-- skillcue-ref-tracker -->
+  <script>
+    (function () {
+      try {
+        var sp = new URLSearchParams(location.search);
+        var code = (sp.get('ref') || sp.get('promo') || '').trim().toUpperCase();
+        if (code && /^[A-Z0-9_-]{2,32}$/.test(code)) {
+          localStorage.setItem('skillcue_ref', code);
+          var vk = 'skillcue_ref_visited_' + code;
+          if (!sessionStorage.getItem(vk)) {
+            sessionStorage.setItem(vk, '1');
+            fetch('/gateway/promo/visit', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ code: code }),
+              keepalive: true
+            }).catch(function () {});
+          }
+        }
+        var active = code || (localStorage.getItem('skillcue_ref') || '').trim().toUpperCase();
+        if (active && /^[A-Z0-9_-]{2,32}$/.test(active)) {
+          document.querySelectorAll('a[href^="/pay"]').forEach(function (a) {
+            var u = new URL(a.getAttribute('href'), location.origin);
+            if (!u.searchParams.get('ref')) {
+              u.searchParams.set('ref', active);
+              a.setAttribute('href', u.pathname + u.search);
+            }
+          });
+        }
+      } catch (e) {}
+    })();
+  </script>
 </body>
 </html>

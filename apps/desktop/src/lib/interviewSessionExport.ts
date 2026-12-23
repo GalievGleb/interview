@@ -76,6 +76,7 @@ export interface CopilotAnswerPipeline {
 }
 
 export interface CopilotAnswerEntry {
+  contentSensitive?: boolean;
   id: string;
   question: string;
   spoken: string;

@@ -25,6 +25,14 @@ function taskState(updatedAtMs: number, expiresAtMs: number): string {
 }
 
 describe('resolveStructuredScreenAssistEnabled', () => {
+  it('enables production Windows only with a known Electron platform', () => {
+    expect(resolveStructuredScreenAssistEnabled('production', true, 'win32')).toBe(true);
+    for (const platform of ['darwin', 'linux', undefined]) {
+      expect(resolveStructuredScreenAssistEnabled('production', true, platform)).toBe(false);
+    }
+    expect(resolveStructuredScreenAssistEnabled('devbuild', true, 'win32')).toBe(false);
+    expect(resolveStructuredScreenAssistEnabled('production', false, 'win32')).toBe(false);
+  });
   it('enables the accepted structured pipeline only in Alpha', () => {
     expect(resolveStructuredScreenAssistEnabled('alphabuild', true)).toBe(true);
   });
@@ -43,6 +51,23 @@ describe('resolveStructuredScreenAssistEnabled', () => {
 });
 
 describe('parseOpaqueScreenTaskState', () => {
+  it('retains a full legitimate browser statement while rejecting image payloads', () => {
+    const now = 10_000;
+    const base = JSON.parse(taskState(now, now + 60_000));
+    base.browser_task_document = {
+      version: 1, captureId: 'capture-1', tabId: 8, documentId: 'task-1',
+      url: 'https://example.com/task', title: 'Task', revision: 'rev-1',
+      capturedAtMs: now, completeness: 'complete', issues: [],
+      documents: [{ id: 'statement', role: 'statement', label: 'Instructions',
+        language: 'text', text: 'Implement the function with exact cases ' + 'word '.repeat(1000) }],
+    };
+    const raw = JSON.stringify(base);
+    expect(parseOpaqueScreenTaskState(raw, now)?.value).toBe(raw);
+    base.browser_task_document.documents[0].text = 'A'.repeat(300);
+    expect(parseOpaqueScreenTaskState(JSON.stringify(base), now)).not.toBeNull();
+    base.image = 'data:image/jpeg;base64,QUJD';
+    expect(parseOpaqueScreenTaskState(JSON.stringify(base), now)).toBeNull();
+  });
   it('accepts a bounded unexpired server state without exposing its internals', () => {
     const now = 10_000;
     const raw = taskState(now, now + 60_000);
@@ -50,6 +75,7 @@ describe('parseOpaqueScreenTaskState', () => {
     expect(parseOpaqueScreenTaskState(raw, now)).toEqual({
       value: raw,
       expiresAtMs: now + 60_000,
+      hasBrowserTaskDocument: false,
     });
   });
 
@@ -171,6 +197,32 @@ describe('ScreenTaskStateMemory', () => {
 
     vi.advanceTimersByTime(10_000);
 
+    expect(memory.current()).toBeUndefined();
+    expect(memory.beginRequest('continue')).toMatchObject({ taskAction: 'new', taskState: undefined });
+  });
+
+  it('expires and resets document-bearing state without carrying browser text', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(10_000);
+    const withDocument = JSON.stringify({
+      ...JSON.parse(taskState(10_000, 20_000)),
+      browser_task_document: {
+        version: 1, captureId: 'capture-1', tabId: 8, documentId: 'task-1',
+        url: 'https://example.com/task', title: 'Task', revision: 'rev-1',
+        capturedAtMs: 10_000, completeness: 'complete', issues: [],
+        documents: [{ id: 'statement', role: 'statement', label: 'Instructions',
+          language: 'text', text: 'PRIVATE_TASK_SENTINEL' }],
+      },
+    });
+    const memory = new ScreenTaskStateMemory();
+    const first = memory.beginRequest('new');
+    expect(memory.commit(first.generation, withDocument)).toBe(true);
+    expect(memory.current()).toBe(withDocument);
+    memory.reset();
+    expect(memory.current()).toBeUndefined();
+    const second = memory.beginRequest('new');
+    expect(memory.commit(second.generation, withDocument)).toBe(true);
+    vi.advanceTimersByTime(10_000);
     expect(memory.current()).toBeUndefined();
     expect(memory.beginRequest('continue')).toMatchObject({ taskAction: 'new', taskState: undefined });
   });

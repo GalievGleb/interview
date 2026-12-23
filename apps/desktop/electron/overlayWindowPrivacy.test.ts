@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   enforceOverlayWindowPrivacy,
   showOverlayWindowPrivately,
@@ -19,6 +19,26 @@ function fakeWindow(destroyed = false) {
 }
 
 describe('overlay window privacy', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('passes the effective native topmost level on Windows', () => {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
+    const window = fakeWindow();
+
+    expect(enforceOverlayWindowPrivacy(window, false)).toBe(true);
+    expect(window.setAlwaysOnTop).toHaveBeenCalledWith(true, 'pop-up-menu');
+  });
+
+  it.each(['darwin', 'linux'] as const)('keeps the default topmost call on %s', (platform) => {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue(platform);
+    const window = fakeWindow();
+
+    expect(enforceOverlayWindowPrivacy(window, false)).toBe(true);
+    expect(window.setAlwaysOnTop).toHaveBeenCalledWith(true);
+  });
+
   it('reapplies capture and taskbar protection after the native window is shown', () => {
     const window = fakeWindow();
 

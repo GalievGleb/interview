@@ -26,14 +26,12 @@ describe('HH chat account reset', () => {
       conversations: HhChatState['conversations'];
       pendingDecisions: HhChatState['pendingDecisions'];
       confirmedFacts: HhChatState['confirmedFacts'];
-      polling: boolean;
       error: string | null;
       activeNegotiations: number;
       checkedNegotiations: number;
       unreadMessages: number;
     };
     internal.config.enabled = true;
-    internal.polling = true;
     internal.error = 'old account error';
     internal.activeNegotiations = 4;
     internal.checkedNegotiations = 3;

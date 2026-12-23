@@ -51,6 +51,168 @@ const exactSevenQuestionRecruiterMessage = [
   'Мы рассмотрим Ваше резюме в ближайшее время. Если оно заинтересует нас, мы обязательно свяжемся с Вами для обсуждения деталей. С наилучшими пожеланиями, Центр подбора персонала Правительства Москвы 10:32',
 ].join(' ');
 
+describe('HH scheduling confirmation safety', () => {
+  function fixture(withPrevious = true) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'skillcue-hh-calendar-safe-'));
+    const calendar = new InterviewCalendarStore(root);
+    calendar.saveSettings({
+      availabilityConfigured: true, minimumNoticeMin: 0,
+      availability: Array.from({ length: 7 }, (_, weekday) => ({ id: `day-${weekday}`, weekday, startMinutes: 9 * 60, endMinutes: 19 * 60 })),
+    });
+    const negotiation = { index: 0, key: 'QA\u0000Acme', vacancyTitle: 'QA', companyName: 'Acme', isDiscussion: true, hasUnread: true, isRejected: false };
+    const slots = [new Date(2026, 8, 28, 11).toISOString(), new Date(2026, 8, 28, 16).toISOString()];
+    if (withPrevious) calendar.upsertThread({
+      negotiationKey: negotiation.key, vacancyTitle: 'QA', companyName: 'Acme', type: 'technical',
+      stage: 'awaiting_recruiter', recruiterMessage: 'Когда удобно интервью?', offeredSlots: slots, selectedStartAt: slots[0],
+    });
+    const chat = new HhChatBrowser(root, async () => { throw new Error('No browser transport permitted'); }, async () => { throw new Error('No provider calls permitted'); }, calendar);
+    const scheduling = chat as unknown as { handleSchedulingMessage: (n: typeof negotiation, message: string, canReply: boolean) => { handled: boolean; reply?: string } };
+    return { root, calendar, negotiation, slots, scheduling };
+  }
+
+  it('interprets recruiter wall time using the saved calendar zone', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-09-27T06:00:00Z'));
+    const f = fixture(false);
+    try {
+      f.calendar.saveSettings({ timezone: 'Europe/Moscow' });
+      const result = f.scheduling.handleSchedulingMessage(f.negotiation, 'Собеседование 28 сентября 2026 в 10:00, вам удобно?', true);
+      expect(result.reply).toContain('10:00');
+      expect(f.calendar.getState().events[0]?.startAt).toBe('2026-09-28T07:00:00.000Z');
+    } finally { fs.rmSync(f.root, { recursive: true, force: true }); vi.useRealTimers(); }
+  });
+
+  it.each([
+    ['Не подходит первый вариант', true],
+    ['Первый вариант не устраивает', true],
+    ['Собеседование 28 сентября 2026 в 11:00 нас не устраивает', true],
+    ['Собеседование 28 сентября 2026 в 11:00 нас не устраивает', false],
+    ['Нет, первый вариант', true],
+    ['Не первый вариант', true],
+    ['Не подходит 28 сентября 2026 в 11:00', true],
+    ['Не подходит 28 сентября 2026 в 11:00', false],
+    ['Не подтверждаю встречу 28 сентября 2026 в 11:00', true],
+    ['Отлично', true],
+    ['Давайте первый или второй вариант', true],
+    ['Договорились: 28 сентября 2026 в 11:00 или в 16:00', true],
+  ])('does not accept or confirm an unsafe scheduling reply: %s (previous=%s)', (message, withPrevious) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 8, 27, 10));
+    const f = fixture(withPrevious as boolean);
+    try {
+      const result = f.scheduling.handleSchedulingMessage(f.negotiation, message as string, true);
+      expect(result.handled).toBe(true);
+      expect(f.calendar.getState().events).toEqual([]);
+      expect(f.calendar.getThread(f.negotiation.key)?.stage).toBe('needs_attention');
+      expect(f.calendar.getThread(f.negotiation.key)?.selectedStartAt).toBeUndefined();
+      expect(result.reply).not.toMatch(/подтверждаю|мне подходит|буду на связи/i);
+    } finally {
+      vi.useRealTimers();
+      fs.rmSync(f.root, { recursive: true, force: true });
+    }
+  });
+
+  it('confirms a positive response to the only offered slot', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 8, 27, 10));
+    const f = fixture();
+    try {
+      f.calendar.upsertThread({ ...f.calendar.getThread(f.negotiation.key)!, offeredSlots: [f.slots[1]], selectedStartAt: undefined });
+      const result = f.scheduling.handleSchedulingMessage(f.negotiation, 'Отлично', true);
+      expect(result.reply).toMatch(/подтверждаю/i);
+      expect(f.calendar.getState().events).toEqual([expect.objectContaining({ status: 'confirmed', startAt: f.slots[1] })]);
+    } finally {
+      vi.useRealTimers();
+      fs.rmSync(f.root, { recursive: true, force: true });
+    }
+  });
+
+  it('does not cancel an interview when the recruiter explicitly says it is not cancelled', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 8, 27, 10));
+    const f = fixture();
+    try {
+      const event = f.calendar.scheduleFromNegotiation({ negotiationKey: f.negotiation.key,
+        vacancyTitle: 'QA', companyName: 'Acme', type: 'technical', status: 'confirmed', start: new Date(f.slots[0]),
+      }).events[0];
+      const result = f.scheduling.handleSchedulingMessage(f.negotiation, 'Собеседование не отменяем, всё в силе', true);
+      expect(f.calendar.getEvent(event.id)).toEqual(event);
+      expect(f.calendar.getThread(f.negotiation.key)?.stage).not.toBe('cancelled');
+      expect(result.reply).not.toContain('Если появится новая дата');
+    } finally {
+      vi.useRealTimers();
+      fs.rmSync(f.root, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['Отлично', 'Договорились'])('does not recreate a completed interview from stale thread confirmation: %s', (message) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 8, 27, 10));
+    const f = fixture(false);
+    try {
+      const old = f.calendar.upsertEvent({ negotiationKey: f.negotiation.key, vacancyTitle: 'QA', companyName: 'Acme',
+        type: 'hr', status: 'confirmed', source: 'hh', startAt: new Date(2026, 8, 25, 11).toISOString(),
+        endAt: new Date(2026, 8, 25, 12).toISOString(), completedAt: new Date(2026, 8, 25, 12).toISOString(), sessionId: 'old-session',
+      }).events[0];
+      f.calendar.upsertThread({ negotiationKey: f.negotiation.key, vacancyTitle: 'QA', companyName: 'Acme', type: 'hr',
+        stage: 'confirmed', recruiterMessage: 'Договорились', offeredSlots: [old.startAt], selectedStartAt: old.startAt,
+      });
+      const result = f.scheduling.handleSchedulingMessage(f.negotiation, message, true);
+      expect(f.calendar.getState().events).toEqual([old]);
+      expect(result.reply).not.toMatch(/подтверждаю|буду на связи/i);
+    } finally {
+      vi.useRealTimers();
+      fs.rmSync(f.root, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['Подтверждаю встречу 31 февраля 2027 в 11:00', 'Договорились в 16:00'])(
+    'does not reuse an old single slot when the explicit date or time is unresolved: %s', (message) => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date(2026, 8, 27, 10));
+      const f = fixture();
+      try {
+        f.calendar.upsertThread({ ...f.calendar.getThread(f.negotiation.key)!, offeredSlots: [f.slots[0]] });
+        const result = f.scheduling.handleSchedulingMessage(f.negotiation, message, true);
+        expect(result.handled).toBe(true);
+        expect(f.calendar.getState().events).toEqual([]);
+        expect(f.calendar.getThread(f.negotiation.key)?.stage).toBe('needs_attention');
+        expect(result.reply).not.toMatch(/подтверждаю|мне подходит|буду на связи/i);
+      } finally {
+        vi.useRealTimers();
+        fs.rmSync(f.root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it('confirms the active stage while keeping the completed stage intact', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 8, 27, 10));
+    const f = fixture(false);
+    try {
+      const base = { negotiationKey: f.negotiation.key, vacancyTitle: 'QA', companyName: 'Acme' };
+      const old = f.calendar.upsertEvent({ ...base, id: 'completed-hr', type: 'hr', status: 'confirmed', source: 'hh',
+        startAt: new Date(2026, 8, 25, 11).toISOString(), endAt: new Date(2026, 8, 25, 12).toISOString(),
+        completedAt: new Date(2026, 8, 25, 12).toISOString(), sessionId: 'old-session',
+      }).events[0];
+      f.calendar.upsertEvent({ ...base, id: 'active-technical', type: 'technical', status: 'proposed', source: 'hh',
+        startAt: f.slots[1], endAt: new Date(2026, 8, 28, 17).toISOString(),
+      });
+      f.calendar.upsertThread({ ...base, type: 'technical', stage: 'awaiting_recruiter', recruiterMessage: 'Когда удобно?', offeredSlots: f.slots });
+      const result = f.scheduling.handleSchedulingMessage(f.negotiation, 'Давайте второй вариант', true);
+      expect(result.reply).toMatch(/подтверждаю/i);
+      expect(f.calendar.getState().events).toHaveLength(2);
+      expect(f.calendar.getEvent(old.id)).toEqual(old);
+      expect(f.calendar.getEvent('active-technical')).toMatchObject({ status: 'confirmed', startAt: f.slots[1], journeyId: old.journeyId });
+      expect(f.calendar.getEvent('active-technical')?.completedAt).toBeUndefined();
+      expect(f.calendar.getEvent('active-technical')?.sessionId).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+      fs.rmSync(f.root, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('HhChatBrowser current HH contract', () => {
   it('uses the current applicant negotiations route', () => {
     expect(HH_NEGOTIATIONS_URL).toBe('https://hh.ru/applicant/negotiations');
@@ -589,7 +751,16 @@ describe('HhChatBrowser current HH contract', () => {
         isMine: false,
       }]);
 
-      await internals.pollOnce();
+      const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      try {
+        await internals.pollOnce();
+        expect(warning).toHaveBeenCalledExactlyOnceWith(
+          '[hh-chat-browser] skipped chat after an error: Broken chat',
+          expect.objectContaining({ message: 'one broken chat' }),
+        );
+      } finally {
+        warning.mockRestore();
+      }
 
       expect(openNegotiation).toHaveBeenCalledTimes(2);
       expect(openNegotiation.mock.calls.map((call) => (call[1] as { key: string }).key))
@@ -609,9 +780,11 @@ describe('HhChatBrowser current HH contract', () => {
   it('checks chats in small rotating batches so one pass cannot block the whole inbox', async () => {
     const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'skillcue-hh-chat-batches-'));
     try {
+      let currentUrl = HH_NEGOTIATIONS_URL;
       const page = {
         isClosed: () => false,
-        url: () => HH_NEGOTIATIONS_URL,
+        url: () => currentUrl,
+        goto: async (url: string) => { currentUrl = url; },
         locator: () => ({ first: () => ({ waitFor: () => Promise.resolve() }) }),
       };
       const frame = {
@@ -1159,23 +1332,6 @@ describe('HhChatBrowser current HH contract', () => {
     }
   });
 
-  it('counts a reply only after HH renders a new matching outgoing message', () => {
-    const sendAt = source.indexOf('private async sendChatMessage');
-    const pollAt = source.indexOf('private async pollOnce');
-    const pollSource = source.slice(pollAt, sendAt);
-    const sendCallAt = pollSource.indexOf('await this.sendChatAnswer(frame, reply)');
-    const replyCountAt = pollSource.indexOf('this.recordReply({', sendCallAt);
-    const sendSource = source.slice(sendAt);
-    expect(sendSource).toContain('!beforeIds.has(item.id)');
-    expect(sendSource).toContain('HH не подтвердил отправку ответа работодателю');
-    expect(sendCallAt).toBeGreaterThan(-1);
-    expect(replyCountAt).toBeGreaterThan(sendCallAt);
-    expect(source).toContain('const CHAT_BATCH_SIZE = 4');
-    expect(source).toContain('const CHAT_RECOVERY_PAGE_LIMIT = 3');
-    expect(source).toContain('this.pollCursor');
-    expect(source).toContain('this.settleWithin(this.llmCall(prompt), 20_000');
-  });
-
   it('asks the user about unknown employment conditions and recognizes robot recruiters', () => {
     expect(detectChatDecisionKind('Готовы работать как ИП или самозанятый?')).toBe('contract');
     expect(detectChatDecisionKind('Какие у вас зарплатные ожидания?')).toBe('salary');
@@ -1436,7 +1592,7 @@ describe('HhChatBrowser current HH contract', () => {
 
       const state = await chat.answerDecision('decision-1', answer, true);
 
-      expect(sendChatMessage).toHaveBeenCalledWith({}, answer);
+      expect(sendChatMessage).toHaveBeenCalledWith({}, answer, expect.any(Function));
       expect(state.repliesToday).toBe(1);
       expect(state.replyHistory).toHaveLength(1);
       expect(state.replyHistory[0]).toMatchObject({
@@ -1965,6 +2121,7 @@ describe('HhChatBrowser current HH contract', () => {
       expect(sendChatMessage).toHaveBeenCalledWith(
         frame,
         'Минимум — 240 000 ₽ на руки; комфортный уровень готов обсудить с учётом задач и общего компенсационного пакета.',
+        expect.any(Function),
       );
       expect(chat.getState().pendingDecisions).toHaveLength(0);
       expect(chat.getState().replyHistory[0]).toMatchObject({

@@ -1513,7 +1513,7 @@ def test_short_circuit_and_print_decoys_do_not_cover_structural_evidence() -> No
     assert result.missing_stable_ids == ("call", "literal")
 
 
-def test_non_function_python_profiles_fail_with_an_explicit_routable_code() -> None:
+def test_script_stays_unsupported_and_class_pytest_require_real_targets() -> None:
     answer = """Объясню, почему этот профиль требует отдельного валидатора.
 
 ```python
@@ -1528,7 +1528,12 @@ value = 1
             )
         )
 
-        assert result.issue_codes == (ScreenAnswerIssueCode.PYTHON_PROFILE_UNSUPPORTED,)
+        expected = (
+            ScreenAnswerIssueCode.PYTHON_PROFILE_UNSUPPORTED
+            if profile == "script"
+            else ScreenAnswerIssueCode.PYTHON_TARGET_REQUIRED
+        )
+        assert result.issue_codes == (expected,)
 
 
 def test_sql_comment_check_ignores_comment_markers_inside_supported_quoted_tokens() -> None:

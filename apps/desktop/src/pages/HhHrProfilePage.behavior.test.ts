@@ -114,7 +114,7 @@ describe('HR profile question flow', () => {
   });
 
   it('shows recoverable errors instead of an empty or falsely completed profile', () => {
-    expect(profileSource).toContain("setError(cleanRemoteError(loadError, 'Не удалось загрузить вопросы работодателей.'))");
+    expect(profileSource).toContain("setLoadError(cleanRemoteError(loadError, 'Не удалось загрузить вопросы работодателей.'))");
     expect(profileSource).toContain('Загружаю вопросы работодателей…');
     expect(profileSource).toContain('Не удалось загрузить вопросы');
     expect(profileSource).toContain('setReloadKey((current) => current + 1)');

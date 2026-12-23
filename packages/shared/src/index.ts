@@ -39,12 +39,12 @@ export interface PlanLimits {
 export const PLAN_LIMITS: Record<Plan, PlanLimits> = {
   [Plan.BASIC]: {
     sttMinutesPerMonth: 300,
-    llmTokensPerMonth: 500_000,
+    llmTokensPerMonth: 5_000_000,
     modes: [PersonaMode.GENERAL],
   },
   [Plan.PRO]: {
     sttMinutesPerMonth: 1200,
-    llmTokensPerMonth: 2_000_000,
+    llmTokensPerMonth: 20_000_000,
     modes: [PersonaMode.GENERAL, PersonaMode.TECHNICAL],
   },
 };
@@ -238,3 +238,4 @@ export {
   shouldForceProceedIncomplete,
 } from './utteranceBuffer';
 export type { UtteranceBufferEntry, UtteranceSpeaker, UtteranceWaitResult } from './utteranceBuffer';
+export * from './calendarTimeZone';

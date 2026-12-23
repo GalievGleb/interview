@@ -7,6 +7,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
+import { calendarWallDate, calendarDateTimeInput, calendarWallTimeToInstant, normalizeCalendarTimeZone } from '@interview/shared';
 import { hhVacancyUrlFromInput } from '../lib/vacancyInput';
 import {
   AlertTriangle,
@@ -31,7 +32,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import AvailabilityEditor, { AVAILABILITY_DAYS, formatAvailabilitySummary } from '../components/interview/AvailabilityEditor';
+import AvailabilityEditor, { AVAILABILITY_DAYS, formatAvailabilitySummary, formatTimezoneCity, formatTimezoneDisplay } from '../components/interview/AvailabilityEditor';
 import Modal from '../components/Modal';
 import { api } from '../lib/api';
 import { resolvePreferredResume } from '../lib/resumeContext';
@@ -49,7 +50,6 @@ import {
   type CalendarGridNavigationKey,
   type CalendarGridPosition,
 } from '../lib/interviewCalendarGrid';
-import { formatHomeInterviewBadge } from '../lib/homeRadar';
 import { isCompletedInterview, isUpcomingInterview } from '../lib/interviewTiming';
 import { analyzeVacancy } from '../lib/vacancyReview/vacancyReviewService';
 import { listSessions } from '../lib/vacancyReview/vacancyReviewStore';
@@ -84,52 +84,60 @@ function pad(value: number): string {
   return String(value).padStart(2, '0');
 }
 
-function toDateInput(value: Date): string {
-  return `${value.getFullYear()}-${pad(value.getMonth() + 1)}-${pad(value.getDate())}T${pad(value.getHours())}:${pad(value.getMinutes())}`;
-}
-
-function defaultStart(): string {
-  const value = new Date();
-  value.setDate(value.getDate() + 1);
-  value.setHours(10, 0, 0, 0);
-  return toDateInput(value);
+function defaultStart(timezone?: string): string {
+  const value = calendarWallDate(new Date(), timezone);
+  value.setUTCDate(value.getUTCDate() + 1);
+  value.setUTCHours(10, 0, 0, 0);
+  return value.toISOString().slice(0, 16);
 }
 
 function startOfWeek(value: Date): Date {
-  const result = new Date(value.getFullYear(), value.getMonth(), value.getDate());
-  const day = result.getDay() || 7;
-  result.setDate(result.getDate() - day + 1);
+  const result = new Date(Date.UTC(value.getUTCFullYear(), value.getUTCMonth(), value.getUTCDate()));
+  const day = result.getUTCDay() || 7;
+  result.setUTCDate(result.getUTCDate() - day + 1);
   return result;
 }
 
 function addDays(value: Date, amount: number): Date {
   const result = new Date(value);
-  result.setDate(result.getDate() + amount);
+  result.setUTCDate(result.getUTCDate() + amount);
   return result;
 }
 
 function sameDay(left: Date, right: Date): boolean {
-  return left.getFullYear() === right.getFullYear() && left.getMonth() === right.getMonth() && left.getDate() === right.getDate();
+  return left.toISOString().slice(0, 10) === right.toISOString().slice(0, 10);
 }
 
-function formatTime(value: string): string {
-  return new Intl.DateTimeFormat('ru-RU', { hour: '2-digit', minute: '2-digit' }).format(new Date(value));
+function formatZonedTime(value: string, timeZone: string): string {
+  return new Intl.DateTimeFormat('ru-RU', { timeZone, hour: '2-digit', minute: '2-digit' }).format(new Date(value));
 }
 
-function formatFull(value: string): string {
+function formatZonedBadge(value: string, now: Date, timeZone: string): string {
+  const wall = calendarWallDate(new Date(value), timeZone);
+  const today = calendarWallDate(now, timeZone);
+  const label = sameDay(wall, today) ? 'СЕГОДНЯ'
+    : sameDay(wall, addDays(today, 1)) ? 'ЗАВТРА'
+      : new Intl.DateTimeFormat('ru-RU', { timeZone: 'UTC', day: 'numeric', month: 'short' }).format(wall).toLocaleUpperCase('ru-RU');
+  return `${label} · ${formatZonedTime(value, timeZone)}`;
+}
+
+function formatZonedFull(value: string, timeZone: string): string {
+  const instant = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value)
+    ? calendarWallTimeToInstant(value, timeZone) : new Date(value);
+  if (!instant || !Number.isFinite(instant.getTime())) return 'Недопустимое местное время';
   return new Intl.DateTimeFormat('ru-RU', {
+    timeZone,
     weekday: 'long',
     day: 'numeric',
     month: 'long',
     hour: '2-digit',
     minute: '2-digit',
-  }).format(new Date(value));
+  }).format(instant);
 }
 
-function formatEventEnd(startAt: string, durationMin: number): string {
-  const start = new Date(startAt);
-  if (Number.isNaN(start.getTime())) return '—';
-  return new Intl.DateTimeFormat('ru-RU', { hour: '2-digit', minute: '2-digit' }).format(
+function formatEventEnd(start: Date | null, durationMin: number, timeZone: string): string {
+  if (!start) return '—';
+  return new Intl.DateTimeFormat('ru-RU', { timeZone, hour: '2-digit', minute: '2-digit' }).format(
     new Date(start.getTime() + durationMin * 60_000),
   );
 }
@@ -251,7 +259,12 @@ export default function InterviewCalendarPage() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const [state, setState] = useState<InterviewCalendarState>(EMPTY_STATE);
-  const [weekStart, setWeekStart] = useState(() => startOfWeek(new Date()));
+  const [weekStart, setWeekStart] = useState(() => startOfWeek(calendarWallDate(new Date())));
+  const timezone = normalizeCalendarTimeZone(state.settings.timezone);
+  const todayWall = calendarWallDate(new Date(), timezone);
+  const formatTime = (value: string) => formatZonedTime(value, timezone);
+  const formatFull = (value: string) => formatZonedFull(value, timezone);
+  const toDateInput = (value: Date) => calendarDateTimeInput(value, timezone);
   const [focusedSlot, setFocusedSlot] = useState<CalendarGridPosition>({ dayIndex: 0, slotIndex: 0 });
   const [form, setForm] = useState<EventForm | null>(null);
   const [dragSelection, setDragSelection] = useState<CalendarDragSelection | null>(null);
@@ -274,6 +287,12 @@ export default function InterviewCalendarPage() {
   const editEventRef = useRef<(event: InterviewCalendarEvent) => void>(() => {});
   const briefAnalysisCacheRef = useRef(new Map<string, VacancyAnalysis>());
   const calendarSlotRefs = useRef(new Map<string, HTMLButtonElement>());
+  const resolveFormStart = (wallTime: string): Date | null => {
+    const original = state.events.find(event => event.id === form?.id);
+    if (original && toDateInput(new Date(original.startAt)) === wallTime) return new Date(original.startAt);
+    return calendarWallTimeToInstant(wallTime, timezone);
+  };
+  const formStartInstant = form ? resolveFormStart(form.startAt) : null;
 
   useEffect(() => {
     if (!calendar) return;
@@ -287,17 +306,18 @@ export default function InterviewCalendarPage() {
       }
       if (!initialWeekSelected.current) {
         initialWeekSelected.current = true;
-        const currentWeek = startOfWeek(new Date());
+        const currentWeek = startOfWeek(calendarWallDate(new Date(), next.settings.timezone));
+        setWeekStart(currentWeek);
         const currentWeekEnd = addDays(currentWeek, 7);
         const visibleCurrentWeek = next.events.some((event) => {
-          const startsAt = new Date(event.startAt);
+          const startsAt = calendarWallDate(new Date(event.startAt), next.settings.timezone);
           return event.status !== 'cancelled' && startsAt >= currentWeek && startsAt < currentWeekEnd;
         });
         if (!visibleCurrentWeek) {
           const nearest = next.events
             .filter((event) => isUpcomingInterview(event))
             .sort((left, right) => +new Date(left.startAt) - +new Date(right.startAt))[0];
-          if (nearest) setWeekStart(startOfWeek(new Date(nearest.startAt)));
+          if (nearest) setWeekStart(startOfWeek(calendarWallDate(new Date(nearest.startAt), next.settings.timezone)));
         }
       }
     };
@@ -335,16 +355,16 @@ export default function InterviewCalendarPage() {
   const calendarBounds = useMemo(() => calendarGridBounds(
     state.settings.availability,
     activeEvents.flatMap((event) => {
-      const start = new Date(event.startAt);
+      const start = calendarWallDate(new Date(event.startAt), timezone);
       if (!weekDays.some((day) => sameDay(day, start))) return [];
-      const end = new Date(event.endAt);
+      const end = calendarWallDate(new Date(event.endAt), timezone);
       return [{
-        startMinutes: start.getHours() * 60 + start.getMinutes(),
-        endMinutes: sameDay(start, end) ? end.getHours() * 60 + end.getMinutes() : 24 * 60,
+        startMinutes: start.getUTCHours() * 60 + start.getUTCMinutes(),
+        endMinutes: sameDay(start, end) ? end.getUTCHours() * 60 + end.getUTCMinutes() : 24 * 60,
       }];
     }),
     CALENDAR_SLOT_MINUTES,
-  ), [activeEvents, state.settings.availability, weekDays]);
+  ), [activeEvents, state.settings.availability, weekDays, timezone]);
   const calendarSlots = useMemo(() => Array.from(
     { length: (calendarBounds.endMinutes - calendarBounds.startMinutes) / CALENDAR_SLOT_MINUTES },
     (_, index) => calendarBounds.startMinutes + index * CALENDAR_SLOT_MINUTES,
@@ -357,23 +377,23 @@ export default function InterviewCalendarPage() {
     }));
   }, [calendarSlots.length, weekDays.length]);
   const calendarPlacements = useMemo(() => activeEvents.flatMap((event) => {
-    const start = new Date(event.startAt);
+    const start = calendarWallDate(new Date(event.startAt), timezone);
     const dayIndex = weekDays.findIndex((day) => sameDay(day, start));
-    const startMinutes = start.getHours() * 60 + start.getMinutes();
+    const startMinutes = start.getUTCHours() * 60 + start.getUTCMinutes();
     if (dayIndex < 0 || startMinutes < calendarBounds.startMinutes || startMinutes >= calendarBounds.endMinutes) {
       return [];
     }
     const slotIndex = Math.floor((startMinutes - calendarBounds.startMinutes) / CALENDAR_SLOT_MINUTES);
     const durationMinutes = Math.max(
       CALENDAR_SLOT_MINUTES,
-      Math.round((+new Date(event.endAt) - +start) / 60_000),
+      Math.round((+calendarWallDate(new Date(event.endAt), timezone) - +start) / 60_000),
     );
     const span = Math.min(
       Math.ceil(durationMinutes / CALENDAR_SLOT_MINUTES),
       calendarSlots.length - slotIndex,
     );
     return [{ event, dayIndex, slotIndex, span }];
-  }), [activeEvents, calendarBounds, calendarSlots.length, weekDays]);
+  }), [activeEvents, calendarBounds, calendarSlots.length, weekDays, timezone]);
   const nextInterview = upcoming[0];
   const nextInterviewHasVacancyContext = Boolean(
     nextInterview?.vacancyUrl?.trim() || (nextInterview?.vacancyDescription?.trim().length ?? 0) >= 80,
@@ -382,11 +402,11 @@ export default function InterviewCalendarPage() {
 
   const openEventAt = (day: Date, minutes: number, durationMin?: number) => {
     const start = new Date(day);
-    start.setHours(Math.floor(minutes / 60), minutes % 60, 0, 0);
+    start.setUTCHours(Math.floor(minutes / 60), minutes % 60, 0, 0);
     setError('');
     setFormError('');
     setForm(emptyEventForm(
-      toDateInput(start),
+      start.toISOString().slice(0, 16),
       durationMin ?? state.settings.defaultDurationMin ?? EMPTY_SETTINGS.defaultDurationMin,
     ));
   };
@@ -544,9 +564,9 @@ export default function InterviewCalendarPage() {
         : 'Добавьте ссылку HH или укажите вакансию и компанию.');
       return;
     }
-    const start = new Date(resolvedForm.startAt);
-    if (Number.isNaN(start.getTime())) {
-      setFormError('Не удалось распознать дату встречи.');
+    const start = resolveFormStart(resolvedForm.startAt);
+    if (!start) {
+      setFormError('Такого местного времени нет в выбранном часовом поясе. Укажите другое время.');
       return;
     }
     setBusy('event');
@@ -605,7 +625,7 @@ export default function InterviewCalendarPage() {
   const addNextStage = (event: InterviewCalendarEvent) => {
     setFormError('');
     setForm({
-      ...emptyEventForm(defaultStart(), state.settings.defaultDurationMin ?? EMPTY_SETTINGS.defaultDurationMin),
+      ...emptyEventForm(defaultStart(timezone), state.settings.defaultDurationMin ?? EMPTY_SETTINGS.defaultDurationMin),
       journeyId: event.journeyId ?? event.id,
       source: event.source,
       vacancyTitle: event.vacancyTitle,
@@ -765,9 +785,9 @@ export default function InterviewCalendarPage() {
     const event = state.events.find((item) => item.id === eventId && item.status !== 'cancelled');
     if (!event) return;
     briefQueryHandled.current = eventId;
-    setWeekStart(startOfWeek(new Date(event.startAt)));
+    setWeekStart(startOfWeek(calendarWallDate(new Date(event.startAt), timezone)));
     openInterviewBriefRef.current(event);
-  }, [searchParams, state.events]);
+  }, [searchParams, state.events, timezone]);
 
   useEffect(() => {
     const eventId = searchParams.get('edit');
@@ -775,9 +795,9 @@ export default function InterviewCalendarPage() {
     const event = state.events.find((item) => item.id === eventId && item.status !== 'cancelled');
     if (!event) return;
     editQueryHandled.current = eventId;
-    setWeekStart(startOfWeek(new Date(event.startAt)));
+    setWeekStart(startOfWeek(calendarWallDate(new Date(event.startAt), timezone)));
     editEventRef.current(event);
-  }, [searchParams, state.events]);
+  }, [searchParams, state.events, timezone]);
 
   const readinessEditActive = Boolean(form?.id && searchParams.get('edit') === form.id);
   const readinessEditMissing = form ? [
@@ -801,7 +821,7 @@ export default function InterviewCalendarPage() {
           </div>
           <h1 className="page-title">Календарь собеседований</h1>
         </div>
-        <button type="button" className="btn-secondary" onClick={() => { setFormError(''); setForm(emptyEventForm()); }}>
+        <button type="button" className="btn-secondary" onClick={() => { setFormError(''); setForm(emptyEventForm(defaultStart(timezone), state.settings.defaultDurationMin)); }}>
           <CirclePlus size={16} /> Добавить вручную
         </button>
       </header>
@@ -827,12 +847,12 @@ export default function InterviewCalendarPage() {
       )}
 
       {nextInterview && (
-        <section className="interview-next-banner" aria-label={`Ближайшее собеседование: ${formatHomeInterviewBadge(nextInterview.startAt, new Date())}`}>
+        <section className="interview-next-banner" aria-label={`Ближайшее собеседование: ${formatZonedBadge(nextInterview.startAt, new Date(), timezone)}`}>
           <div className="interview-next-banner__icon"><Clock3 size={21} /></div>
           <div className="interview-next-banner__copy">
             <div className="interview-next-banner__heading">
               <p>Ближайшее собеседование</p>
-              <span><CalendarDays size={13} /> {formatHomeInterviewBadge(nextInterview.startAt, new Date())}</span>
+              <span><CalendarDays size={13} /> {formatZonedBadge(nextInterview.startAt, new Date(), timezone)}</span>
             </div>
             <p className="interview-next-banner__title">{nextInterview.companyName} · {nextInterview.vacancyTitle}</p>
             <p className="interview-next-banner__date">{formatFull(nextInterview.startAt)}</p>
@@ -895,10 +915,10 @@ export default function InterviewCalendarPage() {
           <div className="panel-header flex-wrap gap-3">
             <div>
               <h2 className="panel-title">Неделя</h2>
-              <p className="mt-0.5 text-xs text-ink-faint">{new Intl.DateTimeFormat('ru-RU', { month: 'long', year: 'numeric' }).format(weekStart)} · Нажмите или протяните по времени, чтобы добавить собеседование</p>
+              <p className="mt-0.5 text-xs text-ink-faint">{new Intl.DateTimeFormat('ru-RU', { timeZone: 'UTC', month: 'long', year: 'numeric' }).format(weekStart)} · {formatTimezoneCity(timezone)} ({timezone}) · Нажмите или протяните по времени, чтобы добавить собеседование</p>
             </div>
             <div className="ml-auto flex items-center gap-1">
-              <button type="button" className="btn-ghost btn-sm" onClick={() => setWeekStart(startOfWeek(new Date()))}>Сегодня</button>
+              <button type="button" className="btn-ghost btn-sm" onClick={() => setWeekStart(startOfWeek(todayWall))}>Сегодня</button>
               <button type="button" className="skillcue-sidebar__icon-button" aria-label="Предыдущая неделя" onClick={() => setWeekStart(addDays(weekStart, -7))}><ChevronLeft size={17} /></button>
               <button type="button" className="skillcue-sidebar__icon-button" aria-label="Следующая неделя" onClick={() => setWeekStart(addDays(weekStart, 7))}><ChevronRight size={17} /></button>
             </div>
@@ -915,7 +935,7 @@ export default function InterviewCalendarPage() {
               <div className="contents" role="row">
                 <div className="interview-week-corner" role="columnheader" aria-label="Время" />
                 {weekDays.map((day, index) => {
-                  const today = sameDay(day, new Date());
+                  const today = sameDay(day, todayWall);
                   return (
                     <div
                       key={`header-${day.toISOString()}`}
@@ -924,7 +944,7 @@ export default function InterviewCalendarPage() {
                       style={{ gridColumn: index + 2, gridRow: 1 }}
                     >
                       <span>{DAYS[index].short}</span>
-                      <strong>{day.getDate()}</strong>
+                      <strong>{day.getUTCDate()}</strong>
                     </div>
                   );
                 })}
@@ -952,9 +972,9 @@ export default function InterviewCalendarPage() {
                           if (node) calendarSlotRefs.current.set(key, node);
                           else calendarSlotRefs.current.delete(key);
                         }}
-                        className={`interview-week-slot ${sameDay(day, new Date()) ? 'is-today' : ''} ${dragSelection?.dayIndex === dayIndex && slotIndex >= Math.min(dragSelection.startSlot, dragSelection.currentSlot) && slotIndex <= Math.max(dragSelection.startSlot, dragSelection.currentSlot) ? 'is-selecting' : ''}`}
+                        className={`interview-week-slot ${sameDay(day, todayWall) ? 'is-today' : ''} ${dragSelection?.dayIndex === dayIndex && slotIndex >= Math.min(dragSelection.startSlot, dragSelection.currentSlot) && slotIndex <= Math.max(dragSelection.startSlot, dragSelection.currentSlot) ? 'is-selecting' : ''}`}
                         style={{ gridColumn: dayIndex + 2, gridRow: slotIndex + 2 }}
-                        aria-label={`Добавить собеседование: ${DAYS[dayIndex].label}, ${day.getDate()}, ${time}`}
+                        aria-label={`Добавить собеседование: ${DAYS[dayIndex].label}, ${day.getUTCDate()}, ${time}`}
                         title={`Нажмите или протяните от ${time}`}
                         onPointerDown={(event) => beginSlotSelection(dayIndex, slotIndex, event)}
                         onFocus={() => setFocusedSlot({ dayIndex, slotIndex })}
@@ -1058,7 +1078,7 @@ export default function InterviewCalendarPage() {
               const meta = typeMeta(event.type);
               return (
                 <div key={event.id} className="flex flex-wrap items-center gap-3 px-5 py-3.5">
-                  <div className="w-36 shrink-0"><p className="text-sm font-semibold text-ink">{formatTime(event.startAt)}</p><p className="text-xs text-ink-faint">{new Intl.DateTimeFormat('ru-RU', { day: 'numeric', month: 'short', weekday: 'short' }).format(new Date(event.startAt))}</p></div>
+                  <div className="w-36 shrink-0"><p className="text-sm font-semibold text-ink">{formatTime(event.startAt)}</p><p className="text-xs text-ink-faint">{new Intl.DateTimeFormat('ru-RU', { timeZone: timezone, day: 'numeric', month: 'short', weekday: 'short' }).format(new Date(event.startAt))}</p></div>
                   <div className="min-w-0 flex-1"><p className="truncate text-sm font-semibold text-ink">{event.companyName}</p><p className="truncate text-xs text-ink-muted">{event.vacancyTitle}</p></div>
                   <span className={`rounded-full border px-2.5 py-1 text-xs ${meta.tone}`}>{meta.label}</span>
                   <button type="button" className="btn-ghost btn-sm" onClick={() => void openInterviewBrief(event)}><BookOpen size={14} /> Подготовка</button>
@@ -1222,7 +1242,7 @@ export default function InterviewCalendarPage() {
         title={readinessEditActive ? 'Данные для 100% готовности' : form?.id ? 'Изменить собеседование' : 'Новое собеседование'}
         subtitle={readinessEditActive
           ? readinessEditSubtitle
-          : form ? formatFull(form.startAt) : ''}
+          : form ? `${formatFull(form.startAt)} · ${formStartInstant ? formatTimezoneDisplay(timezone, formStartInstant) : timezone}` : ''}
         footer={<>
           {formError && <span className="mr-auto self-center text-xs text-red-300" role="alert">{formError}</span>}
           {form?.id && <button type="button" className="btn-ghost mr-auto text-red-300" onClick={() => {
@@ -1266,7 +1286,7 @@ export default function InterviewCalendarPage() {
           </div>
           <div className="grid grid-cols-2 gap-3">
             <label><span className="label">Начало</span><input type="datetime-local" className="field" value={form.startAt} onChange={(event) => setForm({ ...form, startAt: event.target.value })} /></label>
-            <label><span className="label">Окончание</span><select className="field" value={form.durationMin} onChange={(event) => setForm({ ...form, durationMin: Number(event.target.value) })}>{durationOptions(form.durationMin).map((minutes) => <option key={minutes} value={minutes}>до {formatEventEnd(form.startAt, minutes)}</option>)}</select></label>
+            <label><span className="label">Окончание</span><select className="field" value={form.durationMin} onChange={(event) => setForm({ ...form, durationMin: Number(event.target.value) })}>{durationOptions(form.durationMin).map((minutes) => <option key={minutes} value={minutes}>до {formatEventEnd(resolveFormStart(form.startAt), minutes, timezone)}</option>)}</select></label>
           </div>
           <div className="grid gap-3 sm:grid-cols-2">
             {!readinessEditActive && <label><span className="label">Ссылка на встречу <span className="font-normal text-ink-faint">· необязательно</span></span><input className="field" value={form.meetingUrl} onChange={(event) => setForm({ ...form, meetingUrl: event.target.value })} placeholder="https://meet.google.com/…" /></label>}

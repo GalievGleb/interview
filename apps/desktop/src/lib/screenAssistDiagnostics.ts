@@ -151,11 +151,18 @@ export class ScreenAssistDiagnostics {
     return true;
   }
 
-  done(id: string, result: { answer: string; model?: string; modelSource?: string }): boolean {
+  done(id: string, result: {
+    answer: string;
+    model?: string;
+    modelSource?: string;
+    answerSensitive?: boolean;
+  }): boolean {
     const entry = this.mutable(id);
     if (!entry) return false;
     entry.status = 'done';
-    entry.answer = safeText(result.answer, MAX_SCREEN_ANSWER_CHARS);
+    if (!result.answerSensitive) {
+      entry.answer = safeText(result.answer, MAX_SCREEN_ANSWER_CHARS);
+    }
     if (result.model) entry.model = safeText(result.model, 200);
     if (result.modelSource) entry.modelSource = safeText(result.modelSource, 100);
     entry.totalMs = Math.max(0, Math.round(this.now() - this.sessionStartedAt - entry.startedAtMs));

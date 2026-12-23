@@ -2,15 +2,20 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { PrismaDeviceSessionRepository } from './prisma-device-session.repository';
 
-test('device limit transaction casts PostgreSQL advisory lock result to text', async () => {
+test('device limit transaction casts PostgreSQL advisory lock result to text and evicts stalest session', async () => {
   let lockQuery = '';
+  let evictedIds: string[] = [];
   const transaction = {
     $queryRaw: async (strings: TemplateStringsArray) => {
       lockQuery = strings.join('?');
       return [{ lock: '' }];
     },
     deviceSession: {
-      count: async () => 0,
+      findMany: async () => [{ id: 'old-1' }, { id: 'old-2' }],
+      updateMany: async (args: { where: { id: { in: string[] } } }) => {
+        evictedIds = args.where.id.in;
+        return { count: evictedIds.length };
+      },
       create: async () => undefined,
     },
   };
@@ -19,7 +24,7 @@ test('device limit transaction casts PostgreSQL advisory lock result to text', a
   } as never);
 
   const created = await repository.createIfBelowLimit({
-    id: 'session-1',
+    id: 'session-3',
     userId: 'user-1',
     installationHash: 'installation-hash',
     deviceName: 'Test PC',
@@ -31,4 +36,5 @@ test('device limit transaction casts PostgreSQL advisory lock result to text', a
 
   assert.equal(created, true);
   assert.ok(lockQuery.includes('::text AS lock'));
+  assert.deepEqual(evictedIds, ['old-1']);
 });

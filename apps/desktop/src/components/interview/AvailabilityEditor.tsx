@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { normalizeCalendarTimeZone } from '@interview/shared';
 import { CheckCircle2, CircleHelp, Copy, Plus, Trash2 } from 'lucide-react';
 import type { AvailabilityWindow, InterviewCalendarSettings } from '../../types/electron';
 
@@ -118,10 +119,15 @@ function timezoneOffset(timezone: string, at: Date): string {
   }
 }
 
-export function formatTimezoneDisplay(timezone: string, at = new Date()): string {
+export function formatTimezoneCity(timezone: string): string {
+  timezone = normalizeCalendarTimeZone(timezone);
   const fallbackCity = timezone.split('/').at(-1)?.replaceAll('_', ' ') || timezone;
-  const city = TIMEZONE_CITY_LABELS[timezone] ?? fallbackCity;
-  return `${timezoneOffset(timezone, at)} · ${city}`;
+  return TIMEZONE_CITY_LABELS[timezone] ?? fallbackCity;
+}
+
+export function formatTimezoneDisplay(timezone: string, at = new Date()): string {
+  timezone = normalizeCalendarTimeZone(timezone);
+  return `${timezoneOffset(timezone, at)} · ${formatTimezoneCity(timezone)}`;
 }
 
 function noticeLabel(minutes: number): string {

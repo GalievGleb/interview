@@ -239,7 +239,7 @@ describe('LiveSourceHealth', () => {
     expect(health.snapshot().sources.mic.speechStartCount).toBe(0);
   });
 
-  it('invalidates a removed system source before its deadline can warn', () => {
+  it('keeps a removed requested system source visibly failed, not silently pending', () => {
     vi.useFakeTimers();
     try {
       vi.setSystemTime(0);
@@ -253,11 +253,11 @@ describe('LiveSourceHealth', () => {
       vi.advanceTimersByTime(29_999);
 
       expect(health.markSourceRemoved('system')).toEqual({
-        warning: null,
-        transition: null,
+        warning: 'system_capture_failed',
+        transition: 'warning',
       });
       vi.advanceTimersByTime(1);
-      expect(health.evaluate()).toEqual({ warning: null, transition: null });
+      expect(health.evaluate()).toEqual({ warning: 'system_capture_failed', transition: null });
       expect(health.nextEvaluationAtMs()).toBeNull();
       expect(health.snapshot().sources.system).toEqual({
         requested: true,
@@ -269,11 +269,26 @@ describe('LiveSourceHealth', () => {
         firstSpeechAtMs: null,
         signalFrameCount: 0,
         speechStartCount: 0,
-        warning: null,
+        warning: 'system_capture_failed',
       });
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('keeps capture failure visible through microphone events until system capture is restored', () => {
+    const clock = fakeClock();
+    const health = new LiveSourceHealth({ mic: true, system: true }, clock.now);
+    health.markSourceRemoved('system');
+    health.markCaptureReady('mic', 1);
+    for (let speech = 0; speech < 5; speech += 1) health.markSpeechStarted('mic', 1);
+    clock.set(120_000);
+    expect(health.evaluate().warning).toBe('system_capture_failed');
+    health.markCapturePending('mic');
+    health.markCaptureReady('mic', 2);
+    expect(health.snapshot().warning).toBe('system_capture_failed');
+    health.markCaptureReady('system', 1);
+    expect(health.evaluate().warning).toBeNull();
   });
 
   it.each(['pending', 'removed'] as const)(

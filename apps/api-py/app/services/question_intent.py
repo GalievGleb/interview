@@ -53,6 +53,14 @@ _EXPERIENCE_RE = re.compile(
     r"what\s+projects\s+have\s+you)",
     re.IGNORECASE | re.UNICODE,
 )
+_PERSONAL_PROJECT_RE = re.compile(
+    r"(?:расскаж[а-яё]*\s+(?:про|о)\s+(?:(?:последн|сво|ваш|тво)[а-яё]*\s+)?проект[а-яё]*|"
+    r"како[а-яё]*\s+проект[а-яё]*\s+(?:вы|ты)\s+(?:разрабатыва|разработа|дела|создава|созда)[а-яё]*|"
+    r"над\s+каким[а-яё]*\s+проект[а-яё]*\s+(?:вы|ты)\s+работа[а-яё]*|"
+    r"(?:what|which)\s+projects?\s+(?:did|have)\s+you\s+(?:develop(?:ed)?|build|built|work(?:ed)?\s+on)|"
+    r"tell\s+(?:me|us)\s+about\s+(?:your\s+)?(?:last|latest|most\s+recent)\s+project)",
+    re.IGNORECASE | re.UNICODE,
+)
 _PRACTICAL_RE = re.compile(
     r"(?:как\s+ты\s+(?:применял\w*|использовал\w*|настраивал\w*|проверял\w*|запускал\w*|"
     r"работал\w*|делал\w*|писал\w*)|ты\s+сам\w*\s+(?:настраивал\w*|делал\w*|писал\w*|"
@@ -73,10 +81,11 @@ _API_TEST_TASK_RE = re.compile(
     re.IGNORECASE | re.UNICODE,
 )
 _TASK_RE = re.compile(
-    r"(?:напиши(?:те)?|реализуй(?:те)?|реализовать|исправь(?:те)?\s+(?:код|функц)|"
+    r"(?:напиши(?:те)?|написать|реализуй(?:те)?|реализовать|исправь(?:те)?\s+(?:код|функц)|"
     r"дополни(?:те)?\s+(?:код|функц)|что\s+(?:верн[её]т|выведет|произойд[её]т)|"
     r"какой\s+(?:будет\s+)?результат|дан(?:ы|о)?\s+(?:код|выражени\w*|словар\w*)|"
-    r"как\s+определить\s+(?:точн\w*\s+)?порядок(?:\s+выполнения|\s+для\s+кода)?|write\s+(?:code|a\s+function|tests?)|"
+    r"как\s+определить\s+(?:точн\w*\s+)?порядок(?:\s+выполнения|\s+для\s+кода)?|"
+    r"write\s+(?:(?:a|an|the)\s+)?(?:code|function|class|decorator|sql(?:\s+query)?|query|script|tests?)\b|"
     r"implement\s+(?:a\s+)?(?:function|class|test)|fix\s+(?:the\s+)?code|"
     r"what\s+(?:does|will)\s+.+\s+(?:return|print|output))",
     re.IGNORECASE | re.UNICODE,
@@ -258,6 +267,13 @@ def classify_interview_question_intent(
     ambiguity: str | None = None,
 ) -> AnswerStrategy:
     q_text = (question or "").strip()
+    marker = "\nУточнение кандидата:\n"
+    if marker in q_text:
+        # The current phrase, not old code quoted as context, owns an explicit
+        # new topic. Ambiguous continuations can still inherit the old task.
+        current = classify_interview_question_intent(q_text.rsplit(marker, 1)[-1])
+        if current["question_intent"] != "unclear":
+            return current
     q = q_text.lower()
     if not q:
         return _STRATEGIES["unclear"].copy()
@@ -269,7 +285,7 @@ def classify_interview_question_intent(
         intent = "technical_task"
     elif _BEHAVIORAL_RE.search(q_text):
         intent = "behavioral"
-    elif _EXPERIENCE_RE.search(q_text):
+    elif _EXPERIENCE_RE.search(q_text) or _PERSONAL_PROJECT_RE.search(q_text):
         intent = "experience"
     elif _PRACTICAL_RE.search(q_text) and not _DEFINITION_RE.search(q_text):
         intent = "practical_usage"

@@ -3,7 +3,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.errors import AppError
-from app.db.models import Document
+from app.db.models import DocChunk, Document
 from app.db.session import get_db
 from app.services import candidate_profile, rag_service
 
@@ -147,12 +147,21 @@ def get_document(document_id: str, db: Session = Depends(get_db)) -> dict:
 def delete_document(
     document_id: str, background: BackgroundTasks, db: Session = Depends(get_db)
 ) -> dict:
-    doc = db.query(Document).filter(Document.id == document_id).first()
-    if not doc:
-        raise AppError("Document not found", 404, "not_found")
-    kind = doc.kind
-    db.delete(doc)
-    db.commit()
+    rag_service.begin_document_write(db)
+    try:
+        doc = db.query(Document).filter(Document.id == document_id).first()
+        if not doc:
+            raise AppError("Document not found", 404, "not_found")
+        kind = doc.kind
+        # Foreign keys are not globally enabled, so delete children explicitly.
+        db.query(DocChunk).filter(DocChunk.document_id == document_id).delete(
+            synchronize_session=False
+        )
+        db.delete(doc)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     if kind in _PROFILE_KINDS:
         background.add_task(candidate_profile.refresh_profile_pack_background)
     return {"deleted": document_id}

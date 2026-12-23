@@ -1,12 +1,19 @@
-import pytest
 from pathlib import Path
-from app.services import screen_task_pipeline as pipeline
 
-from app.services.screen_task_pipeline import _generate_code_answer, ScreenTaskPipelineError
+import pytest
+
+from app.services import screen_task_pipeline as pipeline
+from app.services.screen_task_pipeline import ScreenTaskPipelineError, _generate_code_answer
 from app.services.screen_task_state import (
-    ScreenCodeLanguage, ScreenResponseKind, ScreenTaskRequirements, ScreenTaskState,
-    ScreenTaskTtl, SqlStatementKind, TaskKind,
+    ScreenCodeLanguage,
+    ScreenResponseKind,
+    ScreenTaskRequirements,
+    ScreenTaskState,
+    ScreenTaskTtl,
+    SqlStatementKind,
+    TaskKind,
 )
+
 
 def owner_state():
     return ScreenTaskState(

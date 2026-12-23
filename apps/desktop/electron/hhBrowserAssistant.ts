@@ -1754,6 +1754,8 @@ export class HhBrowserAssistant {
   private readonly emitState: EmitState;
   private state: HhAssistantState;
   private stopApplyRequested = false;
+  private backupSuspended = false;
+  private beforeBackupStopRequested = false;
   private applyInFlight = false;
   private automationRunInFlight = false;
   private scheduleTimer: NodeJS.Timeout | null = null;
@@ -2299,6 +2301,7 @@ export class HhBrowserAssistant {
   }
 
   private persist(): void {
+    if (this.backupSuspended) return;
     try {
       fs.mkdirSync(path.dirname(this.statePath), { recursive: true });
       fs.writeFileSync(
@@ -6336,6 +6339,7 @@ export class HhBrowserAssistant {
   async runNow(
     trigger: Exclude<HhAutomationRunTrigger, 'direct_link' | 'resume'> = 'manual',
   ): Promise<HhAssistantState> {
+    if (this.backupSuspended) return this.getState();
     if (this.applyInFlight || this.automationRunInFlight) {
       this.update({ message: 'Предыдущий прогон ещё выполняется.' });
       return this.getState();
@@ -6588,6 +6592,7 @@ export class HhBrowserAssistant {
   }
 
   private scheduleVerificationResume(until = this.state.verificationCooldownUntil): void {
+    if (this.backupSuspended) return;
     this.clearVerificationResumeTimer();
     if (!until || !this.state.config.autoSend || this.state.queuePaused) return;
     const delayMs = Math.max(1_000, Date.parse(until) - Date.now());
@@ -6640,6 +6645,7 @@ export class HhBrowserAssistant {
     delayMs = 30 * 60 * 1_000,
     reason = 'pending_queue_retry',
   ): void {
+    if (this.backupSuspended) return;
     this.clearQueueResumeTimer();
     const skippedReason = !this.state.config.autoSend
       ? 'auto_send_disabled'
@@ -6735,6 +6741,7 @@ export class HhBrowserAssistant {
   }
 
   startDailySchedule(announce = true): void {
+    if (this.backupSuspended) return;
     this.clearScheduleTimer();
     const config = this.state.config;
     if (!config.autoRunDaily) return;
@@ -6765,8 +6772,28 @@ export class HhBrowserAssistant {
     this.clearScheduleTimer();
   }
 
+  /** Runtime-only freeze: late callbacks cannot overwrite imported files. */
+  suspendForBackup(): void {
+    if (this.backupSuspended) return;
+    this.backupSuspended = true;
+    this.beforeBackupStopRequested = this.stopApplyRequested;
+    this.stopApplyRequested = true;
+    this.clearScheduleTimer();
+    this.clearQueueResumeTimer();
+    this.clearVerificationResumeTimer();
+  }
+
+  resumeAfterBackup(): void {
+    if (!this.backupSuspended) return;
+    this.backupSuspended = false;
+    this.stopApplyRequested = this.beforeBackupStopRequested;
+    this.startDailySchedule(false);
+    this.scheduleVerificationResume();
+    this.scheduleQueueResume();
+  }
+
   private async onScheduleTick(): Promise<void> {
-    if (this.scheduleRunning) return;
+    if (this.backupSuspended || this.scheduleRunning) return;
     this.scheduleRunning = true;
     try {
       if (this.state.config.query) await this.runNow('schedule');

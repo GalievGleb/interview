@@ -6,6 +6,12 @@ import zlib from 'node:zlib';
 const BACKUP_VERSION = 1 as const;
 const MAX_FILE_BYTES = 128 * 1024 * 1024;
 const MAX_TOTAL_BYTES = 256 * 1024 * 1024;
+const MAX_RENDERER_VALUE_LENGTH = 5_000_000;
+const DATABASE_PATH = 'backend-data/copilot.sqlite';
+const DATABASE_COMPANIONS = [
+  'backend-data/copilot.sqlite-wal',
+  'backend-data/copilot.sqlite-shm',
+] as const;
 
 const ALLOWED_FILES = new Set([
   'backend-data/copilot.sqlite',
@@ -63,10 +69,15 @@ interface BackupArchive {
 }
 
 export class BackupService {
+  private readonly maxTotalBytes: number;
+
   constructor(
     private readonly userDataDir: string,
     private readonly now: () => Date = () => new Date(),
-  ) {}
+    limits: Readonly<{ maxTotalBytes?: number }> = {},
+  ) {
+    this.maxTotalBytes = limits.maxTotalBytes ?? MAX_TOTAL_BYTES;
+  }
 
   exportTo(destination: string, rendererStorage: Record<string, string>) {
     const files: Record<string, string> = {};
@@ -78,7 +89,7 @@ export class BackupService {
       const content = fs.readFileSync(source);
       if (content.length > MAX_FILE_BYTES) throw new Error('BACKUP_TOO_LARGE');
       totalBytes += content.length;
-      if (totalBytes > MAX_TOTAL_BYTES) throw new Error('BACKUP_TOO_LARGE');
+      if (totalBytes > this.maxTotalBytes) throw new Error('BACKUP_TOO_LARGE');
       files[relative] = content.toString('base64');
       manifestFiles.push({
         path: relative,
@@ -87,11 +98,12 @@ export class BackupService {
       });
     }
 
-    const safeRendererStorage = Object.fromEntries(
-      Object.entries(rendererStorage)
-        .filter(([key, value]) => ALLOWED_RENDERER_KEYS.has(key) && typeof value === 'string')
-        .map(([key, value]) => [key, value.slice(0, 5_000_000)]),
-    );
+    const safeRendererStorage: Record<string, string> = {};
+    for (const [key, value] of Object.entries(rendererStorage)) {
+      if (!ALLOWED_RENDERER_KEYS.has(key) || typeof value !== 'string') continue;
+      if (value.length > MAX_RENDERER_VALUE_LENGTH) throw new Error('BACKUP_TOO_LARGE');
+      safeRendererStorage[key] = value;
+    }
     const archive: BackupArchive = {
       manifest: {
         version: BACKUP_VERSION,
@@ -101,8 +113,23 @@ export class BackupService {
       files,
       rendererStorage: safeRendererStorage,
     };
+    const serialized = JSON.stringify(archive);
+    if (Buffer.byteLength(serialized, 'utf8') > this.maxTotalBytes) throw new Error('BACKUP_TOO_LARGE');
+    const compressed = zlib.gzipSync(serialized, { level: 9 });
+    if (compressed.length > this.maxTotalBytes) throw new Error('BACKUP_TOO_LARGE');
+
     fs.mkdirSync(path.dirname(destination), { recursive: true });
-    fs.writeFileSync(destination, zlib.gzipSync(JSON.stringify(archive), { level: 9 }), { mode: 0o600 });
+    const temporaryDestination = path.join(
+      path.dirname(destination),
+      `.${path.basename(destination)}.${process.pid}.${crypto.randomUUID()}.tmp`,
+    );
+    try {
+      fs.writeFileSync(temporaryDestination, compressed, { mode: 0o600, flag: 'wx' });
+      fs.renameSync(temporaryDestination, destination);
+    } catch (error) {
+      fs.rmSync(temporaryDestination, { force: true });
+      throw error;
+    }
     return {
       path: destination,
       manifestVersion: BACKUP_VERSION,
@@ -122,27 +149,92 @@ export class BackupService {
     };
   }
 
+  /** Validated bytes stay private; apply cannot re-read a replaced source path. */
+  prepare(source: string) {
+    const bytes = fs.readFileSync(source);
+    const archive = this.readAndValidate(bytes);
+    return {
+      digest: sha256(bytes),
+      preview: {
+        manifestVersion: BACKUP_VERSION,
+        createdAt: archive.manifest.createdAt,
+        fileCount: archive.manifest.files.length,
+        rendererKeyCount: Object.keys(archive.rendererStorage).length,
+      },
+      rendererStorage: { ...archive.rendererStorage },
+      apply: (currentRendererStorage: Record<string, string>) => this.applyArchive(archive, currentRendererStorage),
+    };
+  }
+
   apply(source: string, currentRendererStorage: Record<string, string> = {}) {
     const archive = this.readAndValidate(source);
+    return this.applyArchive(archive, currentRendererStorage);
+  }
+
+  private applyArchive(archive: BackupArchive, currentRendererStorage: Record<string, string>) {
     const rollbackDir = path.join(this.userDataDir, 'backups');
     const stamp = this.now().toISOString().replace(/[:.]/gu, '-');
     const rollbackPath = path.join(rollbackDir, `rollback-${stamp}.skillcue-backup`);
     this.exportTo(rollbackPath, currentRendererStorage);
+    const rollbackArchive = this.readAndValidate(rollbackPath);
+    const importedPaths = new Set(archive.manifest.files.map((entry) => entry.path));
+    const mutationPaths = new Set(importedPaths);
+    if (importedPaths.has(DATABASE_PATH)) {
+      for (const companion of DATABASE_COMPANIONS) mutationPaths.add(companion);
+    }
+    const stagingDir = path.join(rollbackDir, `.import-${stamp}-${crypto.randomUUID()}`);
+    const staged = new Map<string, string>();
+    let mutationsStarted = false;
+    try {
+      fs.mkdirSync(stagingDir, { recursive: false, mode: 0o700 });
+      for (const [index, entry] of archive.manifest.files.entries()) {
+        const stagedPath = path.join(stagingDir, String(index));
+        fs.writeFileSync(stagedPath, Buffer.from(archive.files[entry.path], 'base64'), { mode: 0o600 });
+        staged.set(entry.path, stagedPath);
+      }
 
-    for (const entry of archive.manifest.files) {
-      const target = this.safeTarget(entry.path);
-      fs.mkdirSync(path.dirname(target), { recursive: true });
-      fs.writeFileSync(target, Buffer.from(archive.files[entry.path], 'base64'), { mode: 0o600 });
+      mutationsStarted = true;
+      for (const relative of ALLOWED_FILES) {
+        if (!mutationPaths.has(relative)) continue;
+        const target = this.safeTarget(relative);
+        const stagedPath = staged.get(relative);
+        if (stagedPath) {
+          fs.mkdirSync(path.dirname(target), { recursive: true });
+          fs.renameSync(stagedPath, target);
+        } else {
+          fs.rmSync(target, { force: true });
+        }
+      }
+      fs.rmSync(stagingDir, { recursive: true, force: true });
+    } catch (error) {
+      if (mutationsStarted) {
+        const rollbackErrors = this.restoreFiles(rollbackArchive, mutationPaths);
+        try {
+          fs.rmSync(stagingDir, { recursive: true, force: true });
+        } catch (cleanupError) {
+          rollbackErrors.push(cleanupError);
+        }
+        if (rollbackErrors.length > 0) {
+          const rollbackFailure = new Error(`BACKUP_ROLLBACK_FAILED:${rollbackPath}`, { cause: error }) as Error & {
+            rollbackErrors: unknown[];
+          };
+          rollbackFailure.rollbackErrors = rollbackErrors;
+          throw rollbackFailure;
+        }
+      } else {
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+      }
+      throw error;
     }
     return { rollbackPath, rendererStorage: archive.rendererStorage };
   }
 
-  private readAndValidate(source: string): BackupArchive {
+  private readAndValidate(source: string | Buffer): BackupArchive {
     let archive: BackupArchive;
     try {
-      const compressed = fs.readFileSync(source);
-      if (compressed.length > MAX_TOTAL_BYTES) throw new Error('BACKUP_TOO_LARGE');
-      archive = JSON.parse(zlib.gunzipSync(compressed, { maxOutputLength: MAX_TOTAL_BYTES }).toString('utf8')) as BackupArchive;
+      const compressed = typeof source === 'string' ? fs.readFileSync(source) : source;
+      if (compressed.length > this.maxTotalBytes) throw new Error('BACKUP_TOO_LARGE');
+      archive = JSON.parse(zlib.gunzipSync(compressed, { maxOutputLength: this.maxTotalBytes }).toString('utf8')) as BackupArchive;
     } catch (error) {
       if (error instanceof Error && error.message === 'BACKUP_TOO_LARGE') throw error;
       throw new Error('BACKUP_INVALID', { cause: error });
@@ -171,16 +263,50 @@ export class BackupService {
       totalBytes += content.length;
       if (
         content.length !== entry.size || content.length > MAX_FILE_BYTES ||
-        totalBytes > MAX_TOTAL_BYTES || sha256(content) !== entry.sha256
+        totalBytes > this.maxTotalBytes || sha256(content) !== entry.sha256
       ) throw new Error('BACKUP_CHECKSUM_INVALID');
     }
     if (Object.keys(archive.files).some((file) => !listed.has(file))) throw new Error('BACKUP_INVALID');
+    if (DATABASE_COMPANIONS.some((companion) => listed.has(companion)) && !listed.has(DATABASE_PATH)) {
+      throw new Error('BACKUP_INVALID');
+    }
     for (const [key, value] of Object.entries(archive.rendererStorage)) {
-      if (!ALLOWED_RENDERER_KEYS.has(key) || typeof value !== 'string' || value.length > 5_000_000) {
+      if (!ALLOWED_RENDERER_KEYS.has(key) || typeof value !== 'string' || value.length > MAX_RENDERER_VALUE_LENGTH) {
         throw new Error('BACKUP_RENDERER_DATA_INVALID');
       }
     }
     return archive;
+  }
+
+  private restoreFiles(rollbackArchive: BackupArchive, mutationPaths: Set<string>): unknown[] {
+    const rollbackErrors: unknown[] = [];
+    const originalFiles = new Set(rollbackArchive.manifest.files.map((entry) => entry.path));
+    for (const relative of mutationPaths) {
+      const target = this.safeTarget(relative);
+      try {
+        if (!originalFiles.has(relative)) {
+          fs.rmSync(target, { force: true });
+          continue;
+        }
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        const restorePath = path.join(
+          path.dirname(target),
+          `.${path.basename(target)}.${process.pid}.${crypto.randomUUID()}.restore`,
+        );
+        try {
+          fs.writeFileSync(restorePath, Buffer.from(rollbackArchive.files[relative], 'base64'), {
+            mode: 0o600,
+            flag: 'wx',
+          });
+          fs.renameSync(restorePath, target);
+        } finally {
+          fs.rmSync(restorePath, { force: true });
+        }
+      } catch (error) {
+        rollbackErrors.push(error);
+      }
+    }
+    return rollbackErrors;
   }
 
   private safeTarget(relative: string): string {

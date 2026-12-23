@@ -113,7 +113,10 @@ export default function HhApplicationsPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const [state, setState] = useState<HhAssistantState | null>(null);
   const [draft, setDraft] = useState(EMPTY_CONFIG);
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
   const [excludedKeywords, setExcludedKeywords] = useState('');
+  const excludedKeywordsEditedRef = useRef(false);
   const [email, setEmail] = useState('');
   const [code, setCode] = useState('');
   const emailRef = useRef<HTMLInputElement>(null);
@@ -129,6 +132,8 @@ export default function HhApplicationsPage() {
   const [chatState, setChatState] = useState<HhChatState | null>(null);
   const [chatBusy, setChatBusy] = useState(false);
   const [chatError, setChatError] = useState('');
+  const [chatLoadError, setChatLoadError] = useState('');
+  const [calendarError, setCalendarError] = useState('');
   const [chatDecisionDrafts, setChatDecisionDrafts] = useState<Record<string, string>>({});
   const [chatDraftPreparing, setChatDraftPreparing] = useState(false);
   const chatDraftPreparationRef = useRef(false);
@@ -137,6 +142,7 @@ export default function HhApplicationsPage() {
   const [calendarState, setCalendarState] = useState<InterviewCalendarState | null>(null);
   const [availabilityOpen, setAvailabilityOpen] = useState(false);
   const [automationError, setAutomationError] = useState('');
+  const [automationLoadError, setAutomationLoadError] = useState('');
   const [showSearchRequirement, setShowSearchRequirement] = useState(false);
   const [vacancyUrl, setVacancyUrl] = useState('');
   const [vacancyUrlError, setVacancyUrlError] = useState('');
@@ -176,26 +182,48 @@ export default function HhApplicationsPage() {
   useEffect(() => {
     if (!assistant) return;
     let active = true;
-    void assistant.getState().then((next) => {
+    let initialSnapshotCurrent = true;
+    const applyState = (next: HhAssistantState) => {
+      setState(next);
+      setAutomationLoadError('');
+      if (draftRef.current === EMPTY_CONFIG) {
+        draftRef.current = next.config;
+        setDraft(next.config);
+      }
+      if (!excludedKeywordsEditedRef.current) {
+        setExcludedKeywords(next.config.excludedKeywords.join(', '));
+      }
+    };
+    const unsubscribe = assistant.onState((next) => {
       if (!active) return;
-      setState(next); setDraft(next.config);
-      setExcludedKeywords(next.config.excludedKeywords.join(', '));
-    }).catch((error) => {
-      if (active) setAutomationError(errorMessage(error, 'Не удалось загрузить состояние откликов.'));
+      initialSnapshotCurrent = false;
+      applyState(next);
     });
-    const unsubscribe = assistant.onState((next) => { if (active) setState(next); });
+    void assistant.getState().then((next) => {
+      if (!active || !initialSnapshotCurrent) return;
+      applyState(next);
+    }).catch((error) => {
+      if (active && initialSnapshotCurrent) {
+        setAutomationLoadError(errorMessage(error, 'Не удалось загрузить состояние откликов.'));
+      }
+    });
     return () => { active = false; unsubscribe(); };
   }, [assistant]);
 
   useEffect(() => {
     if (!chat) return;
     let active = true;
+    let latestRequest = 0;
     const refresh = () => {
+      const request = ++latestRequest;
       void chat.getState().then((next) => {
-        if (!active) return;
+        if (!active || request !== latestRequest) return;
         setChatState(next);
+        setChatLoadError('');
       }).catch((error) => {
-        if (active) setChatError(errorMessage(error, 'Не удалось загрузить состояние диалогов HR.'));
+        if (active && request === latestRequest) {
+          setChatLoadError(errorMessage(error, 'Не удалось загрузить состояние диалогов HR.'));
+        }
       });
     };
     refresh();
@@ -228,10 +256,22 @@ export default function HhApplicationsPage() {
   useEffect(() => {
     if (!calendar) return;
     let active = true;
-    void calendar.getState().then((next) => { if (active) setCalendarState(next); }).catch((error) => {
-      if (active) setChatError(errorMessage(error, 'Не удалось загрузить доступность для созвонов.'));
+    let initialSnapshotCurrent = true;
+    const unsubscribe = calendar.onState((next) => {
+      if (!active) return;
+      initialSnapshotCurrent = false;
+      setCalendarState(next);
+      setCalendarError('');
     });
-    const unsubscribe = calendar.onState((next) => { if (active) setCalendarState(next); });
+    void calendar.getState().then((next) => {
+      if (!active || !initialSnapshotCurrent) return;
+      setCalendarState(next);
+      setCalendarError('');
+    }).catch((error) => {
+      if (active && initialSnapshotCurrent) {
+        setCalendarError(errorMessage(error, 'Не удалось загрузить доступность для созвонов.'));
+      }
+    });
     return () => { active = false; unsubscribe(); };
   }, [calendar]);
 
@@ -981,9 +1021,9 @@ export default function HhApplicationsPage() {
         </nav>
       </header>
 
-      {pageMode === 'activity' && automationError && (
+      {pageMode === 'activity' && (automationError || automationLoadError) && (
         <p className="rounded-xl border border-red-500/25 bg-red-500/5 p-3 text-sm text-red-300" role="alert">
-          {automationError}
+          {automationError || automationLoadError}
         </p>
       )}
 
@@ -1193,7 +1233,7 @@ export default function HhApplicationsPage() {
               <label className="block"><span className="label">Опыт</span><select className="field" value={draft.experience} onChange={(e) => setDraft({ ...draft, experience: e.target.value })}><option value="">Любой</option><option value="noExperience">Без опыта</option><option value="between1And3">1–3 года</option><option value="between3And6">3–6 лет</option><option value="moreThan6">Более 6 лет</option></select></label>
               <label className="block"><span className="label">Зарплата от</span><input className="field" type="number" min={0} step={10000} value={draft.salaryFrom ?? ''} onChange={(e) => setDraft({ ...draft, salaryFrom: e.target.value ? Number(e.target.value) : null })} placeholder="150 000" /></label>
             </>}
-            <label className="block"><span className="label">Исключить слова</span><input className="field" value={excludedKeywords} onChange={(e) => setExcludedKeywords(e.target.value)} placeholder="стажёр, продажи" /></label>
+            <label className="block"><span className="label">Исключить слова</span><input className="field" value={excludedKeywords} onChange={(e) => { excludedKeywordsEditedRef.current = true; setExcludedKeywords(e.target.value); }} placeholder="стажёр, продажи" /></label>
             <label className="block"><span className="label">Исключить работодателей</span><input className="field" value={draft.excludedEmployers.join(', ')} onChange={(e) => setDraft({ ...draft, excludedEmployers: splitList(e.target.value) })} placeholder="Название компании" /></label>
           </div>}
         </div>
@@ -1245,7 +1285,7 @@ export default function HhApplicationsPage() {
           Сохранённая очередь продолжится {new Date(state.nextQueueResumeAt).toLocaleString('ru-RU')}. Это отдельный повтор очереди, он не зависит от времени ежедневного поиска.
         </p>}
 
-        {automationError && <p role="alert" className="mt-3 text-xs text-red-300">{automationError}</p>}
+        {(automationError || automationLoadError) && <p role="alert" className="mt-3 text-xs text-red-300">{automationError || automationLoadError}</p>}
         <div className="hh-launch-panel__actions">
           <button type="button" className="btn-secondary" disabled={busy !== ''} onClick={() => void saveSettingsOnly()}>{busy === 'settings' ? <Loader2 className="animate-spin" size={15} /> : <Check size={15} />}Сохранить настройки</button>
           {activeRun
@@ -1276,7 +1316,7 @@ export default function HhApplicationsPage() {
           </div>}
         </div>
         {(chatState?.confirmedFacts.length ?? 0) > 0 && <details className="mt-4 rounded-xl border border-surface-border bg-surface-light/50 p-4"><summary className="cursor-pointer text-sm font-medium text-ink">Запомненные условия: {chatState?.confirmedFacts.length}</summary><div className="mt-3 space-y-2">{chatState?.confirmedFacts.map((fact) => <div key={fact.id} className="flex items-start gap-3 rounded-lg border border-surface-border p-3"><div className="min-w-0 flex-1"><p className="text-xs font-medium text-ink">{fact.question}</p><p className="mt-1 text-xs text-ink-muted">{fact.answer}</p></div><button type="button" className="btn-ghost btn-sm shrink-0" disabled={chatBusy} onClick={() => void forgetChatFact(fact.id)}><Trash2 size={13} />Удалить</button></div>)}</div></details>}
-        {(chatError || chatState?.error) && <p className="mt-3 rounded-lg border border-amber-500/25 bg-amber-500/5 p-3 text-xs text-amber-200">{chatError || chatState?.error}</p>}
+        {(chatError || chatLoadError || calendarError || chatState?.error) && <p className="mt-3 rounded-lg border border-amber-500/25 bg-amber-500/5 p-3 text-xs text-amber-200">{chatError || chatLoadError || calendarError || chatState?.error}</p>}
       </section>}
 
       {/* The full questionnaire moved to /applications/hr-profile so the vacancy queue stays compact.

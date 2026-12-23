@@ -22,10 +22,20 @@ export class PrismaDeviceSessionRepository implements DeviceSessionRepository {
   async createIfBelowLimit(record: DeviceSessionRecord, limit: number): Promise<boolean> {
     return this.prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`skillcue-device:${record.userId}`}))::text AS lock`;
-      const active = await tx.deviceSession.count({
+      const active = await tx.deviceSession.findMany({
         where: { userId: record.userId, revokedAt: null },
+        orderBy: { lastSeenAt: 'asc' },
+        select: { id: true },
       });
-      if (active >= limit) return false;
+      if (active.length >= limit) {
+        // Keep the active device cap (2), evicting the stalest session(s) so
+        // reinstalling or upgrading never permanently locks a paying user out.
+        const toEvict = active.slice(0, active.length - limit + 1).map((row) => row.id);
+        await tx.deviceSession.updateMany({
+          where: { id: { in: toEvict }, userId: record.userId, revokedAt: null },
+          data: { revokedAt: record.createdAt },
+        });
+      }
       await tx.deviceSession.create({ data: record });
       return true;
     });

@@ -32,18 +32,29 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [license, setLicense] = useState<LicenseInfo | null>(null);
   const [backendStatus, setBackendStatus] = useState<BackendStatus | null>(null);
   const knowledgeRefreshStartedRef = useRef(false);
+  const mountedRef = useRef(true);
+  const keysRefreshGenerationRef = useRef(0);
+  const licenseRefreshGenerationRef = useRef(0);
+  const startupGenerationRef = useRef(0);
 
   const refreshLicense = useCallback(async () => {
+    const generation = ++licenseRefreshGenerationRef.current;
     try {
-      setLicense(await api.licenseStatus());
+      const result = await api.licenseStatus();
+      if (mountedRef.current && generation === licenseRefreshGenerationRef.current) {
+        setLicense(result);
+      }
     } catch {
       /* backend offline — не блокируем работу без данных о лицензии */
     }
   }, []);
 
   const refreshKeys = useCallback(async () => {
+    const generation = ++keysRefreshGenerationRef.current;
+    const isCurrent = () => mountedRef.current && generation === keysRefreshGenerationRef.current;
     try {
       await api.health();
+      if (!isCurrent()) return;
       setBackendOnline(true);
       void liveStartupWarmup.warm();
       if (!knowledgeRefreshStartedRef.current) {
@@ -58,6 +69,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         api.getKeys(),
         api.sttProviders(),
       ]);
+      if (!isCurrent()) return;
       setKeys(keysResult.status === 'fulfilled' ? keysResult.value : null);
       if (sttResult.status === 'fulfilled') {
         const active = sttResult.value.providers.find((p) => p.id === sttResult.value.default);
@@ -66,6 +78,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         setSttReady(false);
       }
     } catch {
+      if (!isCurrent()) return;
       setBackendOnline(false);
       setKeys(null);
       setSttReady(false);
@@ -73,20 +86,33 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
+    const startupGeneration = ++startupGenerationRef.current;
     void (async () => {
       await runStartupRefreshes(refreshKeys, refreshLicense);
-      setLoading(false);
+      if (mountedRef.current && startupGeneration === startupGenerationRef.current) {
+        setLoading(false);
+      }
     })();
     const interval = setInterval(() => void refreshKeys(), 10000);
     // Лицензия меняется редко — проверяем раз в 10 минут.
     const licInterval = setInterval(() => void refreshLicense(), 600000);
     return () => {
+      mountedRef.current = false;
+      startupGenerationRef.current += 1;
+      keysRefreshGenerationRef.current += 1;
+      licenseRefreshGenerationRef.current += 1;
       clearInterval(interval);
       clearInterval(licInterval);
     };
   }, [refreshKeys, refreshLicense]);
 
   useEffect(() => window.electronAPI?.account?.onState?.(() => {
+    licenseRefreshGenerationRef.current += 1;
+    keysRefreshGenerationRef.current += 1;
+    setLicense(null);
+    setKeys(null);
+    setSttReady(false);
     void refreshLicense();
     void refreshKeys();
   }), [refreshLicense, refreshKeys]);
@@ -95,7 +121,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const unsub = window.electronAPI?.onBackendStatus?.((status) => {
       setBackendStatus(status);
-      if (status.state === 'ok') void refreshKeys();
+      if (status.state === 'ok') {
+        void refreshKeys();
+      } else {
+        keysRefreshGenerationRef.current += 1;
+        setBackendOnline(false);
+        setKeys(null);
+        setSttReady(false);
+      }
     });
     return () => unsub?.();
   }, [refreshKeys]);

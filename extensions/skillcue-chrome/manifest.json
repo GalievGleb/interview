@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "SkillCue Alpha — задание из Chrome",
+  "version": "0.1.0",
+  "minimum_chrome_version": "106",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAyEY8CK2DDAiqJZEK0LUVuvHJ3IT4b3hSqBxCuUsitDz7dm7ZnqhVB7UBykhC1k7nPri9yeLZ4r/cGqiXl5Knm9msyhrVdhvbJG8ZQrFQAlCRdfYcTOV4yLy+DrhybJMpomJW32iCT7KaupO9nHXIbBmgupyG4UumNUfm/4RPmoU7iE1eV7/esT7W2PkI+DAs/kLqwMhpDKvip344BQrWc3GQejmCCsdJ4dXUySHaHxRGGdJCgzsiip6+/yLWmGRxbiNxpKJelfZ4um+SjpBpFHBGFwCTv4aZs9+orwUmvsiiAJ72BM731SDvtTMPj6LGAom8cmKvTHIhnPeaC9pdVQIDAQAB",
+  "permissions": ["scripting", "nativeMessaging", "storage", "activeTab", "alarms"],
+  "optional_host_permissions": ["http://*/*", "https://*/*"],
+  "background": { "service_worker": "service-worker.js", "type": "module" },
+  "action": { "default_popup": "popup.html", "default_title": "SkillCue Alpha" }
+}

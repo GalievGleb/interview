@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { SessionDetail } from './api';
-import { sanitizeDebugBundle } from './liveDebugRecorder';
+import { sanitizeDebugBundle, type DebugEvent } from './liveDebugRecorder';
 import { buildSessionDebugReport } from './sessionDebugReport';
 
 function sessionFixture(): SessionDetail {
@@ -54,6 +54,32 @@ function sessionFixture(): SessionDetail {
       },
     },
   };
+}
+
+function sourceHealthFixture(source: 'mic' | 'system' = 'system'): SessionDetail {
+  const session = sessionFixture();
+  session.diagnostics!.schemaVersion = 2;
+  session.diagnostics!.events = [];
+  session.diagnostics!.extra = {
+    sourceHealth: {
+      sources: {
+        [source]: {
+          requested: true, ready: true,
+          firstSignalAtMs: null, firstSpeechAtMs: null, warning: null,
+        },
+      },
+    },
+    exchanges: [],
+  };
+  return session;
+}
+
+function sourceReport(session: SessionDetail): string {
+  return buildSessionDebugReport({
+    session,
+    issue: 'Диагностика источника.',
+    app: { version: '0.1.16', channel: 'alpha', platform: 'win32' },
+  }).content;
 }
 
 describe('buildSessionDebugReport', () => {
@@ -162,7 +188,8 @@ describe('buildSessionDebugReport', () => {
     expect(report.content).toContain('| system | да | да | нет | нет | system_no_signal_after_mic_speech |');
     expect(report.content).toContain('low_quality: 1');
     expect(report.content).toContain('предупреждений источника: 1');
-    expect(report.content).toContain('Запрошенный канал system не показал сигнал или речь');
+    expect(report.content).toContain('Для запрошенного канала system в последнем снимке состояния захвата и сохранённой диагностике нет признаков сигнала или речи');
+    expect(report.content).toContain('Это не доказывает отсутствие аудио за всю сессию');
     expect(report.content).toContain('Реши видимую задачу');
     expect(report.content).toContain('Точный screen-ответ');
     expect(report.content).toContain('openai/gpt-4.1');
@@ -170,6 +197,169 @@ describe('buildSessionDebugReport', () => {
     expect(report.content).toContain('780 мс');
     expect(report.content).toContain('1600 мс');
     expect(report.content).not.toContain('data:image');
+  });
+
+  it.each([
+    ['system', 'final'], ['mic', 'final'],
+    ['system', 'partial'], ['mic', 'partial'],
+    ['system', 'speech_started'], ['mic', 'speech_started'],
+  ] as const)('retains %s speech from explicit %s despite a reset capture snapshot', (source, type) => {
+    const session = sourceHealthFixture(source);
+    session.diagnostics!.events = [{ tMs: 10, type, source, text: 'Распознанная речь' }];
+
+    const report = sourceReport(session);
+
+    expect(report).not.toContain(`Запрошенный канал ${source} не показал сигнал или речь`);
+    expect(report).not.toContain(`Для запрошенного канала ${source} в последнем снимке`);
+    expect(report).toContain(`Канал ${source}: речь наблюдалась в сохранённой диагностике`);
+    expect(report).toContain('Последний снимок состояния захвата');
+    expect(report).toContain(`| ${source} | да | да | нет | нет | — |`);
+  });
+
+  it.each(['mic', 'system'] as const)('uses an explicitly attributed %s exchange after event retention drops', (source) => {
+    const session = sourceHealthFixture(source);
+    session.diagnostics!.retention = {
+      events: { limit: 1000, retained: 0, dropped: 1001, total: 1001 },
+      screenAssists: { limit: 40, retained: 0, dropped: 0, total: 0 },
+    };
+    session.diagnostics!.extra!.exchanges = [{ stt: { source }, question: 'Как проверить API?' }];
+
+    const report = sourceReport(session);
+
+    expect(report).toContain('отброшено: 1001');
+    expect(report).toContain(`Канал ${source}: речь наблюдалась в сохранённой диагностике`);
+    expect(report).not.toContain(`Для запрошенного канала ${source} в последнем снимке`);
+  });
+
+  it.each([
+    { firstSignalAtMs: 0, firstSpeechAtMs: null, row: '| system | да | да | да | нет | — |', speech: false },
+    { firstSignalAtMs: null, firstSpeechAtMs: 0, row: '| system | да | да | нет | да | — |', speech: true },
+  ])('does not diagnose no audio for signal/speech timestamps $firstSignalAtMs/$firstSpeechAtMs', (evidence) => {
+    const session = sourceHealthFixture();
+    session.diagnostics!.extra!.sourceHealth = {
+      sources: {
+        system: {
+          requested: true, ready: true,
+          firstSignalAtMs: evidence.firstSignalAtMs, firstSpeechAtMs: evidence.firstSpeechAtMs,
+        },
+      },
+    };
+
+    const report = sourceReport(session);
+
+    expect(report).toContain(evidence.row);
+    expect(report).not.toContain('Запрошенный канал system не показал сигнал или речь');
+    expect(report).not.toContain('Для запрошенного канала system в последнем снимке');
+    expect(report.includes('Канал system: речь наблюдалась в сохранённой диагностике')).toBe(evidence.speech);
+  });
+
+  it('keeps current failure warnings visible when historical system speech exists', () => {
+    const session = sourceHealthFixture();
+    session.diagnostics!.events = [{ tMs: 10, type: 'speech_started', source: 'system' }];
+    session.diagnostics!.extra!.sourceHealth = {
+      warning: 'system_capture_failed',
+      sources: {
+        system: {
+          requested: true, ready: false, firstSignalAtMs: null, firstSpeechAtMs: null,
+          warning: 'system_capture_failed',
+        },
+      },
+    };
+
+    const report = sourceReport(session);
+
+    expect(report).toContain('| system | да | нет | нет | нет | system_capture_failed |');
+    expect(report).toContain('Канал system: речь наблюдалась в сохранённой диагностике');
+    expect(report).toContain('Исторические признаки речи не подтверждают текущую готовность и не отменяют предупреждения последнего снимка');
+    expect(report).not.toMatch(/источник восстановлен|канал восстановлен/i);
+  });
+
+  it('does not infer a physical source from speaker-only events or transcript', () => {
+    const session = sourceHealthFixture();
+    session.diagnostics!.events = [{ tMs: 10, type: 'final', speaker: 'other', text: 'Речь интервьюера' }];
+    session.diagnostics!.extra!.exchanges = [{ question: 'Как проверить API?' }];
+
+    const report = sourceReport(session);
+
+    expect(report).toContain('| 10 мс | final | — | Речь интервьюера |');
+    expect(report).not.toContain('Канал system: речь наблюдалась');
+    expect(report).toContain('Для запрошенного канала system в последнем снимке');
+    expect(report).toContain('Что такое техники тест-дизайна?');
+  });
+
+  it.each([
+    { tMs: 10, type: 'final', source: 'mic', text: 'Речь в другом канале' },
+    { tMs: 10, type: 'final', source: 'system', text: '   ' },
+    { tMs: 10, type: 'partial', source: 'system', text: '   ' },
+    { tMs: 10, type: 'answer_done', source: 'system', text: 'Ответ модели' },
+  ] satisfies DebugEvent[])('does not use unrelated or empty $type evidence for system speech', (event) => {
+    const session = sourceHealthFixture();
+    session.diagnostics!.events = [event];
+
+    const report = sourceReport(session);
+
+    expect(report).not.toContain('Канал system: речь наблюдалась');
+    expect(report).toContain('Для запрошенного канала system в последнем снимке');
+  });
+
+  it.each([
+    { stt: { source: 'mic' }, question: 'Речь в другом канале' },
+    { stt: { source: 'system' }, question: '   ' },
+    { stt: { source: 'system' } },
+    { stt: { source: 'other' }, question: 'Роль не является источником' },
+  ])('does not use unrelated or empty exchanges as system speech: %j', (exchange) => {
+    const session = sourceHealthFixture();
+    session.diagnostics!.extra!.exchanges = [exchange];
+
+    const report = sourceReport(session);
+
+    expect(report).not.toContain('Канал system: речь наблюдалась');
+    expect(report).toContain('Для запрошенного канала system в последнем снимке');
+  });
+
+  it.each([123, { text: 'Повреждённый вопрос' }])('ignores non-string questions in explicitly sourced exchanges: %j', (question) => {
+    const session = sourceHealthFixture();
+    session.diagnostics!.extra!.exchanges = [{ stt: { source: 'system' }, question }];
+
+    const report = sourceReport(session);
+
+    expect(report).not.toContain('Канал system: речь наблюдалась');
+    expect(report).toContain('Для запрошенного канала system в последнем снимке');
+  });
+
+  it.each([undefined, Number.NaN, Number.POSITIVE_INFINITY])('keeps nonfinite or missing timestamps unknown: %s', (timestamp) => {
+    const session = sourceHealthFixture();
+    session.diagnostics!.extra!.sourceHealth = {
+      sources: { system: { requested: true, firstSignalAtMs: timestamp, firstSpeechAtMs: timestamp } },
+    };
+
+    const report = sourceReport(session);
+
+    expect(report).toContain('| system | да | не записано | не записано | не записано | — |');
+    expect(report).not.toContain('Канал system: речь наблюдалась');
+    expect(report).not.toContain('Для запрошенного канала system в последнем снимке');
+  });
+
+  it('keeps null legacy timestamps unknown without diagnosing no audio', () => {
+    const session = sourceHealthFixture();
+    session.diagnostics!.schemaVersion = 1;
+
+    const report = sourceReport(session);
+
+    expect(report).toContain('| system | да | да | не записано | не записано | — |');
+    expect(report).not.toContain('Для запрошенного канала system в последнем снимке');
+  });
+
+  it('reports attributed retained speech even when no capture snapshot was retained', () => {
+    const session = sourceHealthFixture();
+    delete session.diagnostics!.extra!.sourceHealth;
+    session.diagnostics!.events = [{ tMs: 10, type: 'speech_started', source: 'mic' }];
+
+    const report = sourceReport(session);
+
+    expect(report).toContain('Подробные признаки готовности, сигнала и речи не записаны этой версией');
+    expect(report).toContain('Канал mic: речь наблюдалась в сохранённой диагностике');
+    expect(report).not.toContain('Канал system: речь наблюдалась');
   });
 
   it('labels provider STT and queue timings separately and never calls final-to-dispatch STT', () => {

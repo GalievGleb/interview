@@ -1,12 +1,14 @@
 import { useEffect, useState } from 'react';
 import { useLocation, useSearchParams } from 'react-router-dom';
 import MicrophoneSettings from '../components/MicrophoneSettings';
+import BrowserTaskConnection from '../components/BrowserTaskConnection';
 import LicenseCard from '../components/LicenseCard';
 import PlanPicker from '../components/PlanPicker';
 import AccountCard from '../components/AccountCard';
 import AnswerModesSettings from '../components/AnswerModesSettings';
 import { useTheme, type ThemePref } from '../lib/theme';
 import { RELEASE_NOTES } from '../lib/releaseNotes';
+import { BackupRestoreError, restoreConfirmedBackup } from '../lib/backupRestore';
 import { useI18n, type I18nKey } from '../lib/i18n';
 import { loadLiveCopilotPrefs, saveLiveCopilotPrefs } from '../lib/liveCopilotPrefs';
 import {
@@ -228,6 +230,7 @@ function GeneralSection() {
 
   return (
     <>
+      <BrowserTaskConnection />
       <div className="sc-card mb-5 px-5 py-1.5">
         <SettingRow
           title={`${t('settings.version')}${version ? ` ${version}` : ''}`}
@@ -713,6 +716,8 @@ function BackupCard() {
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
+  const [restartRequired, setRestartRequired] = useState(false);
+  const [recovery, setRecovery] = useState<Record<string, string | null> | null>(null);
   const [preview, setPreview] = useState<{
     token: string;
     createdAt: string;
@@ -767,19 +772,31 @@ function BackupCard() {
     if (!backup || !preview) return;
     setBusy(true); setError('');
     try {
-      const restored = await backup.apply(preview.token, await collectRendererStorage());
-      const allowedKeys = await backup.keys();
-      for (const key of allowedKeys) localStorage.removeItem(key);
-      for (const [key, value] of Object.entries(restored.rendererStorage)) {
-        localStorage.setItem(key, value);
-      }
+      await restoreConfirmedBackup(backup, localStorage, preview.token);
+      setRestartRequired(true);
       setMessage(t('backup.restarting'));
       setPreview(null);
-      await backup.restart();
-    } catch {
-      setError(t('backup.error'));
+      try { await backup.restart(); }
+      catch { setMessage(''); setError(t('backup.restartFailed')); }
+    } catch (failure) {
+      setPreview(null);
+      if (failure instanceof BackupRestoreError) {
+        setRecovery(failure.recovery);
+        setError(`${t('backup.recoveryRequired')} ${failure.message}`);
+      } else {
+        setError(`${t('backup.error')} ${failure instanceof Error ? failure.message : ''}`);
+      }
+    } finally {
       setBusy(false);
     }
+  };
+
+  const restart = async () => {
+    if (!backup) return;
+    setBusy(true); setError('');
+    try { await backup.restart(); setMessage(t('backup.restarting')); }
+    catch { setError(t('backup.restartFailed')); }
+    finally { setBusy(false); }
   };
 
   const previewText = preview
@@ -794,10 +811,10 @@ function BackupCard() {
       <h3 className="text-sm font-semibold text-ink">{t('backup.title')}</h3>
       <p className="mt-1 text-xs leading-relaxed text-ink-muted">{t('backup.desc')}</p>
       <div className="mt-4 flex flex-wrap gap-2">
-        <button type="button" className="btn-primary btn-sm" disabled={busy || !backup} onClick={() => void save()}>
+        <button type="button" className="btn-primary btn-sm" disabled={busy || restartRequired || !backup} onClick={() => void save()}>
           {t('backup.export')}
         </button>
-        <button type="button" className="btn-secondary btn-sm" disabled={busy || !backup} onClick={() => void choose()}>
+        <button type="button" className="btn-secondary btn-sm" disabled={busy || restartRequired || !backup} onClick={() => void choose()}>
           {t('backup.import')}
         </button>
       </div>
@@ -811,6 +828,8 @@ function BackupCard() {
         </div>
       )}
       {message && <p className="mt-3 text-xs text-emerald-400" role="status">{message}</p>}
+      {restartRequired && <button type="button" className="btn-primary btn-sm mt-3" disabled={busy} onClick={() => void restart()}>{t('backup.retryRestart')}</button>}
+      {recovery && <a className="mt-3 block text-xs underline" download="skillcue-settings-recovery.json" href={`data:application/json;charset=utf-8,${encodeURIComponent(JSON.stringify(recovery, null, 2))}`}>{t('backup.downloadRecovery')}</a>}
       {error && <p className="mt-3 text-xs text-red-400" role="alert">{error}</p>}
     </div>
   );

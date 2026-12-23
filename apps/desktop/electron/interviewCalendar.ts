@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { calendarWallDate, calendarDateKey, calendarWallTimeToInstant, normalizeCalendarTimeZone } from '@interview/shared';
 
 export type InterviewType = 'hr' | 'technical' | 'other';
 export type InterviewStatus = 'proposed' | 'confirmed' | 'cancelled';
@@ -98,6 +99,7 @@ export interface InterviewMessageAnalysis {
   type: InterviewType;
   slots: Date[];
   isConfirmation: boolean;
+  isRejection?: boolean;
   isCancellation: boolean;
   meetingUrl?: string;
 }
@@ -192,17 +194,17 @@ export function defaultInterviewCalendarSettings(): InterviewCalendarSettings {
 }
 
 function startOfDay(value: Date): Date {
-  return new Date(value.getFullYear(), value.getMonth(), value.getDate());
+  return new Date(Date.UTC(value.getUTCFullYear(), value.getUTCMonth(), value.getUTCDate()));
 }
 
 function addDays(value: Date, amount: number): Date {
   const result = new Date(value);
-  result.setDate(result.getDate() + amount);
+  result.setUTCDate(result.getUTCDate() + amount);
   return result;
 }
 
 function nextWeekday(now: Date, weekday: number): Date {
-  const current = now.getDay();
+  const current = now.getUTCDay();
   const delta = ((weekday - current + 7) % 7) || 7;
   return addDays(startOfDay(now), delta);
 }
@@ -231,12 +233,14 @@ function collectDateTokens(text: string, now: Date): DateToken[] {
   for (const match of lower.matchAll(numeric)) {
     const day = Number(match[1]);
     const month = Number(match[2]) - 1;
-    let year = match[3] ? Number(match[3]) : now.getFullYear();
+    let year = match[3] ? Number(match[3]) : now.getUTCFullYear();
     if (year < 100) year += 2000;
-    const date = new Date(year, month, day);
-    if (date.getFullYear() === year && date.getMonth() === month && date.getDate() === day) {
-      if (!match[3] && date < startOfDay(now)) date.setFullYear(year + 1);
-      result.push({ index: match.index ?? 0, date });
+    const date = new Date(Date.UTC(year, month, day));
+    if (date.getUTCFullYear() === year && date.getUTCMonth() === month && date.getUTCDate() === day) {
+      if (!match[3] && date < startOfDay(now)) date.setUTCFullYear(year + 1);
+      if (date.getUTCMonth() === month && date.getUTCDate() === day) {
+        result.push({ index: match.index ?? 0, date });
+      }
     }
   }
 
@@ -245,9 +249,11 @@ function collectDateTokens(text: string, now: Date): DateToken[] {
     const month = monthFromWord(match[2]);
     if (month == null) continue;
     const day = Number(match[1]);
-    const year = match[3] ? Number(match[3]) : now.getFullYear();
-    const date = new Date(year, month, day);
-    if (!match[3] && date < startOfDay(now)) date.setFullYear(year + 1);
+    const year = match[3] ? Number(match[3]) : now.getUTCFullYear();
+    const date = new Date(Date.UTC(year, month, day));
+    if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month || date.getUTCDate() !== day) continue;
+    if (!match[3] && date < startOfDay(now)) date.setUTCFullYear(year + 1);
+    if (date.getUTCMonth() !== month || date.getUTCDate() !== day) continue;
     result.push({ index: match.index ?? 0, date });
   }
 
@@ -280,8 +286,8 @@ function collectTimeTokens(text: string): TimeToken[] {
   return result.sort((left, right) => left.index - right.index);
 }
 
-export function parseInterviewSlots(text: string, now = new Date()): Date[] {
-  const dates = collectDateTokens(text, now);
+export function parseInterviewSlots(text: string, now = new Date(), timezone?: string): Date[] {
+  const dates = collectDateTokens(text, calendarWallDate(now, timezone));
   // «10.08» — дата, а не время 10:08. Точечную запись времени (15.30)
   // сохраняем, когда она не совпала с началом валидной календарной даты.
   const times = collectTimeTokens(text).filter(
@@ -293,14 +299,10 @@ export function parseInterviewSlots(text: string, now = new Date()): Date[] {
   for (const time of times) {
     const preceding = dates.filter((date) => date.index <= time.index).at(-1);
     const nearest = preceding ?? dates[0];
-    const value = new Date(
-      nearest.date.getFullYear(),
-      nearest.date.getMonth(),
-      nearest.date.getDate(),
-      time.hour,
-      time.minute,
-    );
-    if (value.getTime() >= now.getTime() - 5 * 60_000) unique.set(value.getTime(), value);
+    const wall = new Date(nearest.date);
+    wall.setUTCHours(time.hour, time.minute);
+    const value = calendarWallTimeToInstant(wall, timezone);
+    if (value && value.getTime() >= now.getTime() - 5 * 60_000) unique.set(value.getTime(), value);
   }
   return [...unique.values()].sort((left, right) => left.getTime() - right.getTime());
 }
@@ -332,14 +334,23 @@ export function requestsCandidateInterviewAvailability(text: string): boolean {
   );
 }
 
-export function analyzeInterviewMessage(text: string, now = new Date()): InterviewMessageAnalysis {
+function rejectsInterviewSlot(text: string): boolean {
+  // Negation can follow any verb or an offered date. Prefer clarification
+  // even for "не против" instead of guessing which clause is being accepted.
+  return /(?:^|[^\p{L}\p{N}_])(?:не|нет|ни)(?=$|[^\p{L}\p{N}_])|неудоб|отмен|отказыва/iu.test(text);
+}
+
+export function analyzeInterviewMessage(text: string, now = new Date(), timezone?: string): InterviewMessageAnalysis {
   const lower = text.toLocaleLowerCase('ru');
-  const slots = parseInterviewSlots(text, now);
+  const slots = parseInterviewSlots(text, now, timezone);
   const schedulingTopic = /собесед|интервью|созвон|встреч|звонок|пообщаться|этап отбора|техничк|техническ/i.test(lower);
   const schedulingAction = /когда|время|дата|удоб|подойд|сможете|давайте|назнач|перенес|отмен|подтверж|договор|жд[её]м|приглаша/i.test(lower);
   const implicitSlotQuestion = slots.length > 0 && /удоб|подойд|сможете|давайте|жд[её]м|подтверж/i.test(lower);
-  const isConfirmation = /договорились|подтвержда|тогда\s+(?:жд[её]м|до встречи)|встреча\s+(?:назначена|состоится)|запланировали|зафиксировали|отлично,?\s+тогда|(?:давайте|подходит)\s+(?:перв|втор|трет|[123])|(?:перв|втор|трет|[123])(?:ый|ой|ий|-?й)?\s+вариант/i.test(lower);
-  const isCancellation = /отмен(?:а|яем|или|яется)|не состоится|ваканси[яю]\s+закрыли|переносим без новой даты/i.test(lower);
+  const isRejection = rejectsInterviewSlot(lower);
+  const isConfirmation = !isRejection && /договорились|подтвержда|тогда\s+(?:жд[её]м|до встречи)|встреча\s+(?:назначена|состоится)|запланировали|зафиксировали|отлично,?\s+тогда|(?:давайте|подходит)\s+(?:перв|втор|трет|[123])|(?:перв|втор|трет|[123])(?:ый|ой|ий|-?й)?\s+вариант/i.test(lower);
+  const isCancellation = /отмен(?:а|яем|или|яется)|не состоится|ваканси[яю]\s+закрыли|переносим без новой даты/i.test(
+    lower.replace(/не\s+отмен[а-яё]*/gi, ''),
+  );
   const meetingUrl = text.match(/https?:\/\/[^\s<>()]+/i)?.[0]?.replace(/[.,!?]+$/, '');
   return {
     isSchedulingMessage: (schedulingTopic && (schedulingAction || slots.length > 0)) || implicitSlotQuestion || isConfirmation || isCancellation,
@@ -347,6 +358,7 @@ export function analyzeInterviewMessage(text: string, now = new Date()): Intervi
     type: detectInterviewType(text),
     slots,
     isConfirmation,
+    isRejection,
     isCancellation,
     meetingUrl,
   };
@@ -355,6 +367,40 @@ export function analyzeInterviewMessage(text: string, now = new Date()): Intervi
 function overlaps(start: Date, end: Date, event: InterviewCalendarEvent): boolean {
   if (event.status === 'cancelled') return false;
   return start < new Date(event.endAt) && end > new Date(event.startAt);
+}
+
+/** Wall-time extrema over [start, end), including both sides of offset jumps. */
+function interviewWallIntervalBounds(start: Date, end: Date, timezone: string): [number, number] {
+  const wallAt = (instant: number) => calendarWallDate(new Date(instant), timezone).getTime();
+  let minimum = Infinity;
+  let maximum = -Infinity;
+  let cursor = start.getTime();
+  // IANA offset transitions are separated by more than six hours. Coarse
+  // segments also cover long calls without assuming equal endpoint offsets
+  // mean a constant offset for the whole interval. Only a segment containing
+  // a transition needs binary search; ordinary calls require two conversions.
+  while (cursor < end.getTime()) {
+    const wallStart = wallAt(cursor);
+    const offset = wallStart - cursor;
+    let boundary = Math.min(cursor + 6 * 3_600_000, end.getTime());
+    const last = boundary - 1;
+    if (wallAt(last) - last !== offset) {
+      let low = cursor;
+      let high = last;
+      while (high - low > 1) {
+        const middle = Math.floor((low + high) / 2);
+        if (wallAt(middle) - middle === offset) low = middle;
+        else high = middle;
+      }
+      boundary = high;
+    }
+    minimum = Math.min(minimum, wallStart);
+    // Exclusive upper limit before the jump; the next segment includes the
+    // wall instant after it. A transition exactly at end is outside the call.
+    maximum = Math.max(maximum, boundary + offset);
+    cursor = boundary;
+  }
+  return [minimum, maximum];
 }
 
 export function isInterviewSlotAvailable(
@@ -366,27 +412,46 @@ export function isInterviewSlotAvailable(
   ignoreEventId?: string,
 ): boolean {
   if (!settings.availabilityConfigured || settings.availability.length === 0) return false;
+  if (!Number.isFinite(start.getTime()) || !Number.isFinite(durationMin) || durationMin <= 0) return false;
   if (start.getTime() < now.getTime() + settings.minimumNoticeMin * 60_000) return false;
   const end = new Date(start.getTime() + durationMin * 60_000);
-  if (start.toDateString() !== end.toDateString()) return false;
-  const startMinutes = start.getHours() * 60 + start.getMinutes();
-  const endMinutes = end.getHours() * 60 + end.getMinutes();
+  const wallStart = calendarWallDate(start, settings.timezone);
+  const wallEnd = calendarWallDate(end, settings.timezone);
+  const dayDelta = (startOfDay(wallEnd).getTime() - startOfDay(wallStart).getTime()) / 86_400_000;
+  const endMinutes = dayDelta * 1440 + wallEnd.getUTCHours() * 60 + wallEnd.getUTCMinutes()
+    + wallEnd.getUTCSeconds() / 60 + wallEnd.getUTCMilliseconds() / 60_000;
+  // A positive absolute duration can end at the same (or earlier) wall clock
+  // during an autumn fold. Do not treat that repeated hour as a negative call.
+  if (dayDelta < 0 || endMinutes > 1440) return false;
+  const [firstWall, lastWall] = interviewWallIntervalBounds(start, end, settings.timezone);
+  const dayStart = startOfDay(wallStart).getTime();
   const insideWindow = settings.availability.some(
     (window) =>
-      window.weekday === start.getDay() &&
-      startMinutes >= window.startMinutes &&
-      endMinutes <= window.endMinutes,
+      window.weekday === wallStart.getUTCDay() &&
+      firstWall >= dayStart + window.startMinutes * 60_000 &&
+      lastWall <= dayStart + window.endMinutes * 60_000,
   );
   if (!insideWindow) return false;
   return !events.some((event) => event.id !== ignoreEventId && overlaps(start, end, event));
 }
 
-function ceilToHalfHour(value: Date): Date {
-  const result = new Date(value);
-  result.setSeconds(0, 0);
-  const minutes = result.getMinutes();
-  result.setMinutes(minutes <= 30 ? (minutes === 0 ? 0 : 30) : 60);
-  return result;
+function collectCalendarDaySlots(day: Date, settings: InterviewCalendarSettings, events: InterviewCalendarEvent[], now: Date, firstPerWindow: boolean): Date[] {
+  const result: Date[] = [];
+  for (const window of settings.availability.filter(w => w.weekday === day.getUTCDay()).sort((a, b) => a.startMinutes - b.startMinutes)) {
+    let previous = -Infinity;
+    for (let minute = Math.ceil(window.startMinutes / 30) * 30; minute < window.endMinutes; minute += 30) {
+      const wall = new Date(day);
+      wall.setUTCMinutes(minute);
+      const candidate = calendarWallTimeToInstant(wall, settings.timezone);
+      if (!candidate || candidate.getTime() - previous < Math.max(60, settings.defaultDurationMin) * 60_000) continue;
+      if (isInterviewSlotAvailable(candidate, settings, events, settings.defaultDurationMin, now)) {
+        result.push(candidate);
+        previous = candidate.getTime();
+        if (firstPerWindow) break;
+      }
+    }
+  }
+  return [...new Map(result.map(slot => [slot.getTime(), slot])).values()];
 }
 
 export function findNextInterviewSlots(
@@ -396,30 +461,11 @@ export function findNextInterviewSlots(
   count = 3,
 ): Date[] {
   if (!settings.availabilityConfigured) return [];
-  const earliest = ceilToHalfHour(new Date(now.getTime() + settings.minimumNoticeMin * 60_000));
+  const earliest = calendarWallDate(new Date(now.getTime() + settings.minimumNoticeMin * 60_000), settings.timezone);
   const result: Date[] = [];
   for (let offset = 0; offset < 28 && result.length < count; offset += 1) {
     const day = addDays(startOfDay(earliest), offset);
-    const windows = settings.availability
-      .filter((window) => window.weekday === day.getDay())
-      .sort((left, right) => left.startMinutes - right.startMinutes);
-    for (const window of windows) {
-      const windowStart = new Date(day);
-      windowStart.setMinutes(window.startMinutes);
-      let cursor = ceilToHalfHour(new Date(Math.max(windowStart.getTime(), earliest.getTime())));
-      const windowEnd = new Date(day);
-      windowEnd.setMinutes(window.endMinutes);
-      while (
-        cursor.getTime() + settings.defaultDurationMin * 60_000 <= windowEnd.getTime() &&
-        result.length < count
-      ) {
-        if (isInterviewSlotAvailable(cursor, settings, events, settings.defaultDurationMin, now)) {
-          result.push(new Date(cursor));
-          break;
-        }
-        cursor = new Date(cursor.getTime() + 30 * 60_000);
-      }
-    }
+    result.push(...collectCalendarDaySlots(day, settings, events, now, true).slice(0, count - result.length));
   }
   return result;
 }
@@ -436,32 +482,10 @@ export function findRecruiterInterviewSlots(
   count = 3,
 ): Date[] {
   if (!settings.availabilityConfigured || count <= 0) return [];
-  const earliest = ceilToHalfHour(new Date(now.getTime() + settings.minimumNoticeMin * 60_000));
-  const spacingMin = Math.max(60, settings.defaultDurationMin);
-  const collectDaySlots = (day: Date): Date[] => {
-    const daySlots: Date[] = [];
-    const windows = settings.availability
-      .filter((window) => window.weekday === day.getDay())
-      .sort((left, right) => left.startMinutes - right.startMinutes);
-    for (const window of windows) {
-      const windowStart = new Date(day);
-      windowStart.setMinutes(window.startMinutes);
-      const windowEnd = new Date(day);
-      windowEnd.setMinutes(window.endMinutes);
-      let cursor = ceilToHalfHour(new Date(Math.max(windowStart.getTime(), earliest.getTime())));
-      while (cursor.getTime() + settings.defaultDurationMin * 60_000 <= windowEnd.getTime()) {
-        if (isInterviewSlotAvailable(cursor, settings, events, settings.defaultDurationMin, now)) {
-          daySlots.push(new Date(cursor));
-          cursor = new Date(cursor.getTime() + spacingMin * 60_000);
-        } else {
-          cursor = new Date(cursor.getTime() + 30 * 60_000);
-        }
-      }
-    }
-    return [...new Map(daySlots.map((slot) => [slot.getTime(), slot])).values()];
-  };
+  const wallNow = calendarWallDate(now, settings.timezone);
+  const collectDaySlots = (day: Date): Date[] => collectCalendarDaySlots(day, settings, events, now, false);
   const nearDays = [0, 1].map((offset) =>
-    collectDaySlots(addDays(startOfDay(now), offset)),
+    collectDaySlots(addDays(startOfDay(wallNow), offset)),
   );
 
   const chosen = new Map<number, Date>();
@@ -480,7 +504,7 @@ export function findRecruiterInterviewSlots(
 
   if (chosen.size < count) {
     for (let offset = 2; offset < 28 && chosen.size < count; offset += 1) {
-      const laterDay = collectDaySlots(addDays(startOfDay(now), offset));
+      const laterDay = collectDaySlots(addDays(startOfDay(wallNow), offset));
       for (const slot of laterDay) {
         if (chosen.size >= count) break;
         chosen.set(slot.getTime(), slot);
@@ -493,6 +517,7 @@ export function findRecruiterInterviewSlots(
 }
 
 function interviewTimezoneSuffix(timezone: string, value: Date): string {
+  timezone = normalizeCalendarTimeZone(timezone);
   try {
     const offset = new Intl.DateTimeFormat('en-US', {
       timeZone: timezone,
@@ -510,18 +535,12 @@ function interviewTimezoneSuffix(timezone: string, value: Date): string {
 }
 
 function dateKeyInTimezone(value: Date, timezone?: string): string {
-  if (!timezone) return `${value.getFullYear()}-${value.getMonth()}-${value.getDate()}`;
-  return new Intl.DateTimeFormat('en-CA', {
-    timeZone: timezone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).format(value);
+  return calendarDateKey(value, timezone);
 }
 
 export function formatInterviewSlotRu(value: Date, timezone?: string): string {
   const formatted = new Intl.DateTimeFormat('ru-RU', {
-    ...(timezone ? { timeZone: timezone } : {}),
+    timeZone: normalizeCalendarTimeZone(timezone),
     weekday: 'short',
     day: 'numeric',
     month: 'short',
@@ -535,31 +554,36 @@ export function formatInterviewSlotRu(value: Date, timezone?: string): string {
 
 export function formatRecruiterInterviewSlotRu(value: Date, now = new Date(), timezone?: string): string {
   const time = new Intl.DateTimeFormat('ru-RU', {
-    ...(timezone ? { timeZone: timezone } : {}),
+    timeZone: normalizeCalendarTimeZone(timezone),
     hour: '2-digit',
     minute: '2-digit',
   }).format(value);
   const suffix = timezone ? interviewTimezoneSuffix(timezone, value) : '';
   if (dateKeyInTimezone(value, timezone) === dateKeyInTimezone(now, timezone)) return `сегодня в ${time}${suffix}`;
-  if (dateKeyInTimezone(value, timezone) === dateKeyInTimezone(addDays(now, 1), timezone)) {
+  if (dateKeyInTimezone(value, timezone) === addDays(calendarWallDate(now, timezone), 1).toISOString().slice(0, 10)) {
     return `завтра в ${time}${suffix}`;
   }
   return formatInterviewSlotRu(value, timezone);
 }
 
 export function chooseThreadSlot(text: string, offeredSlots: string[]): Date | null {
-  if (offeredSlots.length === 0) return null;
+  if (offeredSlots.length === 0 || rejectsInterviewSlot(text)) return null;
   const lower = text.toLocaleLowerCase('ru');
-  const ordinal = /(?:перв|1[- ]?й)/.test(lower)
-    ? 0
-    : /(?:втор|2[- ]?й)/.test(lower)
-      ? 1
-      : /(?:трет|3[- ]?й)/.test(lower)
-        ? 2
-        : -1;
-  if (ordinal >= 0 && offeredSlots[ordinal]) return new Date(offeredSlots[ordinal]);
-  if (offeredSlots.length === 1 || /подходит|соглас|давайте|договорились|отлично/i.test(lower)) {
-    return new Date(offeredSlots[0]);
+  const ordinals = [/перв(?:ый|ого|ому|ом)|1[- ]?й/, /втор(?:ой|ого|ому|ом)|2[- ]?й/, /трет(?:ий|ьего|ьему|ьем)|3[- ]?й/]
+    .flatMap((pattern, index) => pattern.test(lower) ? [index] : []);
+  if (ordinals.length > 1) return null;
+  const chosen = ordinals.length === 1
+    ? offeredSlots[ordinals[0]]
+    : new Set(offeredSlots).size === 1 && /подходит|соглас|давайте|договорились|отлично|подтвержда|^да[.!\s]*$/i.test(lower)
+      ? offeredSlots[0]
+      : undefined;
+  if (chosen) {
+    const value = new Date(chosen);
+    const parts = /^(\d{4})-(\d{2})-(\d{2})T/.exec(chosen);
+    if (!Number.isFinite(value.getTime()) || !parts) return null;
+    const day = new Date(Number(parts[1]), Number(parts[2]) - 1, Number(parts[3]));
+    if (day.getFullYear() !== Number(parts[1]) || day.getMonth() !== Number(parts[2]) - 1 || day.getDate() !== Number(parts[3])) return null;
+    return value;
   }
   return null;
 }
@@ -651,7 +675,7 @@ export class InterviewCalendarStore {
     const existing = input.id
       ? this.state.events.find((item) => item.id === input.id)
       : input.negotiationKey
-        ? this.state.events.find((item) => item.negotiationKey === input.negotiationKey && item.status !== 'cancelled')
+        ? this.state.events.find((item) => item.negotiationKey === input.negotiationKey && item.status !== 'cancelled' && !item.completedAt)
         : undefined;
     const id = existing?.id ?? input.id ?? `interview-${crypto.randomUUID()}`;
     const normalizedVacancyUrl = input.vacancyUrl?.trim();
@@ -723,7 +747,7 @@ export class InterviewCalendarStore {
   cancelNegotiation(negotiationKey: string): InterviewCalendarState {
     const now = new Date().toISOString();
     this.state.events = this.state.events.map((event) =>
-      event.negotiationKey === negotiationKey
+      event.negotiationKey === negotiationKey && !event.completedAt
         ? { ...event, status: 'cancelled' as const, updatedAt: now }
         : event,
     );

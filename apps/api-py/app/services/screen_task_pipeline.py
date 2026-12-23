@@ -10,6 +10,7 @@ import ast
 import hashlib
 import json
 import logging
+import os
 import re
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -18,7 +19,18 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from app.services import provider_adapter
+from app.core.errors import AppError
+from app.services import model_router, provider_adapter
+from app.services.browser_task_document import BrowserTaskDocument, render_browser_task_document
+from app.services.python_comment_formatter import format_python_line_comments
+from app.services.python_repair_feedback import build_python_repair_feedback
+from app.services.python_screen_profiles import (
+    ground_profile_requirements,
+    infer_pytest_existing_subjects,
+    infer_python_dependency_policy,
+    requires_python_function_delivery,
+    requires_python_module_delivery,
+)
 from app.services.screen_answer_validator import (
     ScreenAnswerValidationInput,
     StableCoverageRequirement,
@@ -111,6 +123,8 @@ ObservedDottedIdentifier = Annotated[
 ObservedBoundIdentifier = Annotated[str, Field(pattern=r"^[A-Za-z_]\w*$")]
 SCREEN_TASK_STATE_TTL_MS = MAX_TTL_MS
 MAX_REPAIR_DRAFT_CHARS = 32_000
+SCREEN_OBSERVATION_MAX_TOKENS = 1_800
+SCREEN_OBSERVATION_RECOVERY_MAX_TOKENS = 4_096
 DEFAULT_CHECKLIST_ITEM_COUNT = 5
 CHECKLIST_CROSS_GENERATION_MAX_SIMILARITY = 0.45
 CHECKLIST_INTRA_GENERATION_MAX_SIMILARITY = 0.82
@@ -270,6 +284,11 @@ class _StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
+class _PythonModuleDraft(_StrictModel):
+    explanation: str = Field(min_length=1, max_length=1_200)
+    code: str = Field(min_length=1, max_length=32_000)
+
+
 class _ObservedFinding(_StrictModel):
     claim: str = Field(min_length=1, max_length=800)
     evidence: str = Field(min_length=1, max_length=1_200)
@@ -388,6 +407,48 @@ class _ScreenObservation(_StrictModel):
         ):
             raise ValueError("checklist metadata requires response_kind=checklist")
         return self
+
+
+def _canonicalize_python_module_delivery(
+    observation: _ScreenObservation, *, latest_correction: str,
+) -> _ScreenObservation:
+    request = latest_correction if latest_correction.strip() else "\n".join(
+        source.text for source in observation.sources if source.kind == ScreenSourceKind.TASK_TEXT
+    )
+    if (
+        observation.task_kind == TaskKind.CODE
+        and observation.code_language == ScreenCodeLanguage.PYTHON
+        and requires_python_function_delivery(request)
+    ):
+        return observation.model_copy(update={
+            "python_shape": PythonShape.FUNCTION,
+            "response_kind": ScreenResponseKind.CODE_SOLUTION,
+        })
+    if (
+        observation.task_kind == TaskKind.CODE
+        and observation.code_language == ScreenCodeLanguage.PYTHON
+        and observation.python_shape in {PythonShape.CLASS, PythonShape.PYTEST}
+        and requires_python_module_delivery(request)
+    ):
+        return observation.model_copy(update={"response_kind": ScreenResponseKind.CODE_SOLUTION})
+    return observation
+
+
+def _canonicalize_python_module_metadata(observation: _ScreenObservation) -> _ScreenObservation:
+    # Checklist metadata is inapplicable to these complete Python module profiles.
+    # Producer types and bounds must already have passed strict schema validation.
+    if (
+        observation.response_kind == ScreenResponseKind.CODE_SOLUTION
+        and observation.code_language == ScreenCodeLanguage.PYTHON
+        and observation.python_shape in {PythonShape.CLASS, PythonShape.PYTEST}
+    ):
+        return observation.model_copy(update={
+            "requested_item_count": None,
+            "requested_item_count_explicit": False,
+            "checklist_new_only": False,
+            "checklist_scope": None,
+        })
+    return observation
 
 
 class _ChecklistDraftItem(_StrictModel):
@@ -575,8 +636,12 @@ def _observation_prompt(
     state: ScreenTaskState | None,
     latest_correction: str,
     context: str,
+    browser_task_document: BrowserTaskDocument | None = None,
 ) -> str:
-    state_context = render_screen_task_context(state) if state is not None else "[no prior state]"
+    state_context = (
+        render_screen_task_context(state, include_browser_document=False)
+        if state is not None else "[no prior state]"
+    )
     return (
         "Derive task-relevant grounded conclusions from only visible, supported evidence in "
         "this single viewport and return them in the strict "
@@ -584,7 +649,24 @@ def _observation_prompt(
         "Choose response_kind explicitly. Classify code_language explicitly; never infer SQL "
         "only because a Python signature is absent. For Python, classify python_shape as "
         "function, script, class, or pytest. Populate every capability boolean and every "
-        "structural requirement list. SQL clauses must be individual canonical clause names, "
+        "structural requirement list. For pytest tasks, the function UNDER TEST and its "
+        "signature belong in source context, not required_python_signatures: the answer "
+        "imports and tests that function, rather than defining a replacement. Record "
+        "only explicitly demanded signatures of delivered tests, fixtures or helpers. "
+        "For class tasks, never invent an __init__ signature for a Pydantic model. "
+        "An affirmative request to write/deliver a class, model, tests or complete Python "
+        "file is code_solution, including code plus explanation. Discussing how to write "
+        "code, theory, no-code analysis, execution output, checklist or defect-only requests "
+        "retain their requested response kind. The latest explicit correction owns intent; "
+        "profile labels and quoted/code examples are not delivery requests. "
+        "BaseModel inheritance is a class base, not a required_python_call. Class names, "
+        "field names, annotation types, imported modules and imported names are identifiers, "
+        "not required string literals. Keep these semantic requirements in objective and "
+        "public_contract. required_literals contains actual numeric or quoted string "
+        "values and field bounds; required_python_calls contains actually mandated calls "
+        "such as Field or pytest.mark.parametrize. Transcribe the COMPLETE task statement "
+        "into visible_text and task_text sources, not just its heading. "
+        "SQL clauses must be individual canonical clause names, "
         "REQUIRED means explicitly demanded by the task statement, NOT a guessed solution "
         "plan. A table merely present in the schema is NOT a required SQL identifier. "
         "Do not require JOIN, WHERE, GROUP BY, ORDER BY or a particular table just because "
@@ -629,7 +711,8 @@ def _observation_prompt(
         "and bounded; never copy image data, base64, secrets, or hidden metadata.\n\n"
         f"LATEST CORRECTION:\n{latest_correction or '[none]'}\n\n"
         f"RECENT CONVERSATION:\n{context[-4_000:] or '[none]'}\n\n"
-        f"VALIDATED PRIOR STATE:\n{state_context}"
+        f"VALIDATED PRIOR STATE:\n{state_context}\n\n"
+        f"{render_browser_task_document(browser_task_document)}"
     )
 
 
@@ -702,13 +785,22 @@ def _ground_sql_observation(observation: _ScreenObservation) -> _ScreenObservati
     if not statements:
         return observation
     task_text = '\n'.join(statements)
-    # Quoted AS directives describe output identifiers, not SQL string values.
+    # Explicit result-naming directives describe output identifiers, not SQL
+    # string values. This includes both quoted AS and ordinary task wording.
     # The extractor sometimes puts their bare names into required_literals while
     # listing only qualified schema columns as identifiers. Repeating generation
     # cannot satisfy that contradictory contract with a correct aggregate query.
-    output_aliases = list(dict.fromkeys(re.findall(
-        r'''["'«`]\s*AS\s+([A-Za-z_]\w*)\s*["'»`]''', task_text, re.I,
-    )))
+    output_aliases = list(dict.fromkeys([
+        *re.findall(
+            r'''["'«`]\s*AS\s+([A-Za-z_]\w*)\s*["'»`]''', task_text, re.I,
+        ),
+        *re.findall(
+            r'''\b(?:назовите|назвать|назови|name)\s+(?:the\s+)?'''
+            r'''(?:результат|столбец|поле|result|column|field)\s*:?[ \t]*'''
+            r'''["'«`]?([A-Za-z_]\w*)\b''',
+            task_text, re.I,
+        ),
+    ]))
     alias_keys = {value.casefold() for value in output_aliases}
     def quoted_in_task(value: str) -> bool:
         return bool(re.search(r'(?<!\w)' + re.escape(value) + r'(?!\w)', task_text, re.I))
@@ -731,12 +823,87 @@ def _ground_sql_observation(observation: _ScreenObservation) -> _ScreenObservati
     }).checked()
 
 
+def _coherent_python_sql_statement_kind(
+    facts: _ScreenObservation | ScreenTaskRequirements,
+) -> SqlStatementKind | None:
+    if (
+        facts.code_language == ScreenCodeLanguage.PYTHON
+        and facts.python_shape in {PythonShape.CLASS, PythonShape.PYTEST}
+        and not (
+            facts.required_sql_identifiers
+            or facts.required_sql_clauses
+            or facts.required_sql_bound_ids
+        )
+    ):
+        return None
+    return facts.expected_sql_statement_kind
+
+
+def _ground_python_observation(
+    observation: _ScreenObservation, *, latest_correction: str,
+    state: ScreenTaskState | None = None,
+    browser_task_document: BrowserTaskDocument | None = None,
+) -> _ScreenObservation:
+    effective_shape = observation.python_shape
+    if (
+        effective_shape is None
+        and observation.code_language == ScreenCodeLanguage.PYTHON
+        and observation.correction_mode != CorrectionMode.EXACT_NEW
+        and state is not None
+        and state.requirements.code_language == ScreenCodeLanguage.PYTHON
+        and state.requirements.python_shape in {PythonShape.CLASS, PythonShape.PYTEST}
+    ):
+        effective_shape = state.requirements.python_shape
+    if observation.code_language != ScreenCodeLanguage.PYTHON or effective_shape not in {
+        PythonShape.CLASS, PythonShape.PYTEST,
+    }:
+        return observation
+    # Some extractors omit the full task source while retaining its constraints
+    # in objective/public_contract. Retain their numeric constraints; this pass
+    # only corrects identifiable category errors, never certifies pixel evidence.
+    task_text = "\n".join([
+        *((part.text for part in browser_task_document.documents if part.role == "statement")
+          if browser_task_document else ()),
+        observation.visible_text,
+        *(source.text for source in observation.sources),
+        observation.objective, *observation.public_contract, *observation.constraints,
+        latest_correction,
+    ])
+    subject_sources = [
+        source.text for source in observation.sources if source.kind == ScreenSourceKind.TASK_TEXT
+    ]
+    if browser_task_document is not None:
+        subject_sources.extend(
+            part.text for part in browser_task_document.documents if part.role == "statement"
+        )
+    if state is not None and observation.correction_mode != CorrectionMode.EXACT_NEW:
+        superseded_source_ids = {source.supersedes for source in observation.sources if source.supersedes}
+        subject_sources.extend(
+            source.text for source in active_screen_sources(state)
+            if source.kind == ScreenSourceKind.TASK_TEXT and source.id not in superseded_source_ids
+        )
+    signatures, calls, literals = ground_profile_requirements(
+        shape=effective_shape.value, task_text=task_text,
+        signatures=list(observation.required_python_signatures),
+        calls=list(observation.required_python_calls), literals=observation.required_literals,
+        subject_text="\n".join([*subject_sources, latest_correction]),
+    )
+    return observation.model_copy(update={
+        "required_python_signatures": signatures,
+        "required_python_calls": calls,
+        "required_literals": literals,
+        "expected_sql_statement_kind": _coherent_python_sql_statement_kind(observation),
+    }).checked()
+
+
 async def _extract_observation(
     *,
     image: str,
+    detail_images: Sequence[str] = (),
     state: ScreenTaskState | None,
     latest_correction: str,
     context: str,
+    browser_task_document: BrowserTaskDocument | None = None,
     provider: str,
     model: str,
     reasoning: dict | None,
@@ -762,12 +929,22 @@ async def _extract_observation(
                         state=state,
                         latest_correction=latest_correction,
                         context=context,
+                        browser_task_document=browser_task_document,
                     ),
                 },
                 {"type": "image_url", "image_url": {"url": image, "detail": "high"}},
             ],
         },
     ]
+    if detail_images:
+        messages[1]["content"].insert(1, {
+            "type": "text", "text": "CURRENT FRAME OVERVIEW. Following images are overlapping native detail crops of this SAME frame, not previous screenshots or separate tasks. Read exact letters and literals from the pixels."
+        })
+        for index, detail in enumerate(detail_images, start=1):
+            messages[1]["content"].extend([
+                {"type": "text", "text": f"SAME CURRENT FRAME DETAIL CROP {index}:"},
+                {"type": "image_url", "image_url": {"url": detail, "detail": "high"}},
+            ])
     # Extraction is a bounded schema/OCR step, not the final reasoning step.
     # GPT-5.6 officially supports low effort, which trims sequential latency.
     observation_reasoning = _low_reasoning_effort(reasoning)
@@ -775,31 +952,100 @@ async def _extract_observation(
         # Even low effort exhausted all 1800 OCR tokens before any JSON.
         # Keep thinking for answer/repair, not for evidence transcription.
         observation_reasoning = {"enabled": False, "exclude": True}
+    observation_max_tokens = SCREEN_OBSERVATION_MAX_TOKENS
     last_error: Exception | None = None
+    failure_codes: list[str] = []
     for attempt in range(2):
         try:
             raw = await complete(
                 messages,
                 provider,
                 model,
-                max_tokens=1_800,
+                max_tokens=observation_max_tokens,
                 temperature=0.0,
                 reasoning=observation_reasoning,
                 response_format=_observation_response_format(),
                 screen_workload_phase="observation",
             )
-            observation = _ScreenObservation.model_validate_json(raw, strict=True).checked()
-            return _ground_sql_observation(_derive_scalar_echo_job_defects(observation))
+            # Some compatible endpoints wrap valid schema JSON in a Markdown
+            # fence. Remove only that exact outer presentation, never prose,
+            # missing fields or invalid values; strict validation still applies.
+            normalized = provider_adapter.normalize_json_completion(raw)
+            parsed = _ScreenObservation.model_validate_json(normalized, strict=True)
+            delivery_request = latest_correction
+            if browser_task_document is not None and parsed.code_language == ScreenCodeLanguage.PYTHON:
+                statements = "\n".join(
+                    part.text for part in browser_task_document.documents if part.role == "statement"
+                )
+                if not latest_correction.strip():
+                    delivery_request = statements
+                has_solution_function = any(
+                    re.search(r"(?m)^def\s+[A-Za-z_]\w*\s*\(", part.text)
+                    for part in browser_task_document.documents if part.role == "solution"
+                )
+                # Samples are examples of calls, not a request to author a test module.
+                if (
+                    has_solution_function
+                    and requires_python_function_delivery(delivery_request)
+                ):
+                    parsed = parsed.model_copy(update={
+                        "python_shape": PythonShape.FUNCTION,
+                        "response_kind": ScreenResponseKind.CODE_SOLUTION,
+                    })
+            delivery = _canonicalize_python_module_delivery(
+                parsed, latest_correction=delivery_request,
+            )
+            observation = _canonicalize_python_module_metadata(delivery).checked()
+            return _ground_python_observation(
+                _ground_sql_observation(_derive_scalar_echo_job_defects(observation)),
+                latest_correction=latest_correction,
+                state=state,
+                browser_task_document=browser_task_document,
+            )
         except ScreenTaskPipelineError:
             raise
+        except AppError as exc:
+            if exc.code != "incomplete_response":
+                raise
+            last_error = exc
+            if "observation_truncated" not in failure_codes:
+                failure_codes.append("observation_truncated")
+            if attempt == 0:
+                observation_max_tokens = SCREEN_OBSERVATION_RECOVERY_MAX_TOKENS
+                continue
         except (TypeError, ValueError, ValidationError, json.JSONDecodeError) as exc:
             last_error = exc
+            if isinstance(exc, ValidationError):
+                failure_code = (
+                    "observation_invalid_json"
+                    if any(error["type"] == "json_invalid" for error in exc.errors())
+                    else "observation_schema_invalid"
+                )
+            elif isinstance(exc, json.JSONDecodeError):
+                failure_code = "observation_invalid_json"
+            elif isinstance(exc, TypeError):
+                failure_code = "observation_invalid_type"
+            else:
+                failure_code = "observation_inconsistent"
+            if failure_code not in failure_codes:
+                failure_codes.append(failure_code)
+            issue_types = (
+                ",".join(sorted({error["type"] for error in exc.errors()}))
+                if isinstance(exc, ValidationError) else type(exc).__name__
+            )
+            logger.warning("screen observation invalid model=%s attempt=%s issues=%s", model, attempt + 1, issue_types)
             if attempt == 0:
                 system_content += (
                     " The previous extraction did not satisfy the strict schema. Re-read the "
                     "same image and return a complete, schema-valid observation. Do not reuse "
                     "or quote the prior draft."
                 )
+                if isinstance(exc, ValidationError):
+                    fields = sorted({
+                        str(error["loc"][0]) for error in exc.errors()
+                        if error["loc"] and error["loc"][0] in _ScreenObservation.model_fields
+                    })
+                    system_content += f" Check these schema fields: {', '.join(fields)}. Errors: {issue_types}."
                 messages = [
                     {"role": "system", "content": system_content},
                     messages[1],
@@ -808,6 +1054,7 @@ async def _extract_observation(
     raise ScreenTaskPipelineError(
         "invalid_screen_observation",
         "Не удалось надёжно прочитать экран. Повторите снимок.",
+        issue_codes=tuple(failure_codes),
     ) from last_error
 
 
@@ -895,12 +1142,16 @@ def _normalized_frame(
     )
 
 
-def _new_state(observation: _ScreenObservation, *, now_ms: int) -> ScreenTaskState:
+def _new_state(
+    observation: _ScreenObservation, *, now_ms: int,
+    browser_task_document: BrowserTaskDocument | None = None,
+) -> ScreenTaskState:
     sql_identifiers = _normalized_observation_sql_identifiers(observation)
     return ScreenTaskState(
         task_kind=observation.task_kind,
         response_kind=observation.response_kind,
         correction_mode=observation.correction_mode,
+        browser_task_document=browser_task_document,
         requirements=ScreenTaskRequirements(
             objective=observation.objective.strip(),
             public_contract=tuple(item.strip() for item in observation.public_contract),
@@ -995,15 +1246,6 @@ def _refine_state_metadata(
         CorrectionMode.REFINE,
         CorrectionMode.EXACT_NEW,
     }
-    if (
-        not replace_revocable
-        and previous_statement is not None
-        and current_statement not in {None, previous_statement}
-    ):
-        raise ScreenTaskPipelineError(
-            "invalid_screen_observation",
-            "Новый фрагмент противоречит типу сохранённого SQL-запроса.",
-        )
     expected_sql_statement_kind = current_statement or previous_statement
 
     def merge_requirement(previous: Sequence[str], current: Sequence[str]) -> tuple[str, ...]:
@@ -1016,7 +1258,7 @@ def _refine_state_metadata(
         payload["task_kind"] = observation.task_kind
     payload["response_kind"] = observation.response_kind
     payload["correction_mode"] = observation.correction_mode
-    payload["requirements"] = ScreenTaskRequirements(
+    merged_requirements = ScreenTaskRequirements(
         objective=(
             observation.objective.strip() if replace_revocable else state.requirements.objective
         ),
@@ -1083,6 +1325,20 @@ def _refine_state_metadata(
         checklist_new_only=observation.checklist_new_only,
         checklist_scope=observation.checklist_scope,
     )
+    coherent_statement_kind = _coherent_python_sql_statement_kind(merged_requirements)
+    if (
+        not replace_revocable
+        and previous_statement is not None
+        and current_statement not in {None, previous_statement}
+        and coherent_statement_kind is not None
+    ):
+        raise ScreenTaskPipelineError(
+            "invalid_screen_observation",
+            "Новый фрагмент противоречит типу сохранённого SQL-запроса.",
+        )
+    payload["requirements"] = merged_requirements.model_copy(update={
+        "expected_sql_statement_kind": coherent_statement_kind,
+    })
     return ScreenTaskState.model_validate(payload)
 
 
@@ -1269,6 +1525,16 @@ def _validation_input(
                 for literal, decorated in zip(validation_literals, decorated_literals, strict=True)
             )
     signatures = typed.required_python_signatures
+    imported_subjects = (
+        infer_pytest_existing_subjects("\n".join([
+            *((part.text for part in state.browser_task_document.documents
+               if part.role == "statement") if state.browser_task_document else ()),
+            *(source.text for source in active_screen_sources(state)
+              if source.kind == ScreenSourceKind.TASK_TEXT),
+            latest_correction,
+        ]))
+        if code_language == "python" and typed.python_shape == PythonShape.PYTEST else ()
+    )
     requirements = tuple(
         [
             StableCoverageRequirement(
@@ -1283,6 +1549,13 @@ def _validation_input(
                 python_calls=(value,),
             )
             for index, value in enumerate(typed.required_python_calls, start=1)
+        ]
+        + [
+            StableCoverageRequirement(
+                stable_id=f"required-python-imported-call-{index}",
+                python_calls=(value,),
+            )
+            for index, value in enumerate(imported_subjects, start=1)
         ]
         + [
             StableCoverageRequirement(
@@ -1331,19 +1604,100 @@ def _validation_input(
         ),
         required_sql_identifiers=typed.required_sql_identifiers,
         required_sql_clauses=typed.required_sql_clauses,
+        required_python_imported_calls=imported_subjects,
+        allowed_python_dependencies=(
+            infer_python_dependency_policy(
+                "\n".join(source.text for source in active_screen_sources(state)
+                          if source.kind == ScreenSourceKind.TASK_TEXT),
+                latest_correction=latest_correction,
+            ) if code_language == "python" and typed.python_shape == PythonShape.CLASS else None
+        ),
     )
 
 
 def _answer_prompt(state: ScreenTaskState, latest_correction: str) -> str:
+    python_profile = (
+        "For a Python function, implement the requested signature and behavior with the "
+        "smallest correct body. Use imports and helpers only when the task requires them."
+    )
+    if state.requirements.code_language == ScreenCodeLanguage.PYTHON and (
+        state.requirements.expected_sql_statement_kind is not None
+        or state.requirements.required_sql_identifiers
+        or state.requirements.required_sql_clauses
+        or state.requirements.required_sql_bound_ids
+    ):
+        python_profile = (
+            "For the Python SQL function profile, emit one straight-line target function. "
+            "Execute required SQL directly on the visible connection parameter before "
+            "the terminal return, unless a cursor is explicitly required. When the visible "
+            "return contract is a list of row dictionaries and no extra shaping is required, "
+            "use a terminal [dict(row) for row in rows] over the execute result. Do not add helpers, "
+            "JOIN, CTE, JSON conversion, cursor metadata or wrappers unless typed requirements "
+            "explicitly require them."
+        )
+    if state.requirements.code_language == ScreenCodeLanguage.PYTHON:
+        if state.requirements.python_shape == PythonShape.CLASS:
+            python_profile = (
+                "For the Python class profile, emit a complete module with a real top-level "
+                "class. Allow necessary imports, class fields, Pydantic BaseModel/Field, "
+                "validation decorators and methods. Include every necessary import. "
+                "Preserve every explicit function "
+                "signature, call and literal in real code."
+                " Obey explicit external-dependency lists from task text and corrections; "
+                "standard-library imports remain allowed. For ordinary validation examples, "
+                "merge replacement values into one payload before one constructor call; "
+                "avoid duplicate explicit keywords with ** mapping keys. "
+                "Preserve explicit intentional TypeError checks around Pydantic constructors "
+                "when task requirements permit them."
+            )
+            if re.search(r"\bpydantic\b", render_screen_task_context(state), re.IGNORECASE):
+                python_profile += (
+                    " For Pydantic v2, Field(strip_whitespace=...) is invalid as a "
+                    "trimming constraint. Use ConfigDict(str_strip_whitespace=True), "
+                    "Annotated with StringConstraints(strip_whitespace=True), or an "
+                    "appropriate field_validator calling strip(). Keep genuine Field "
+                    "constraints such as min_length, ge and le."
+                )
+        elif state.requirements.python_shape == PythonShape.PYTEST:
+            python_profile = (
+                "For the Python pytest profile, emit a complete test module with nonempty "
+                "test_ functions or test_ methods in Test classes. Include necessary imports, "
+                "pytest fixtures, parametrization decorators and multiple tests. Preserve "
+                "every explicit function signature, call and literal in real code."
+                " For an explicitly existing function under test, import and call the "
+                "original function from its stated module. Do not redefine, stub, assign "
+                "or mock a replacement for that subject. Its displayed signature is source "
+                "context; delivered signatures describe requested tests, fixtures and helpers. "
+                "Only an explicit affirmative instruction to implement the function permits "
+                "a local definition as part of a mixed implement-and-test task."
+            )
+    module_draft = (
+        state.requirements.code_language == ScreenCodeLanguage.PYTHON
+        and state.requirements.python_shape in {PythonShape.CLASS, PythonShape.PYTEST}
+    )
+    output_contract = (
+        "For this Python module, return strict JSON with exactly explanation and code strings. "
+        "The explanation is short natural Russian prose. The code is one complete runnable "
+        "file with all necessary imports and no Markdown fences. If the task displays a "
+        "computed expected output, include executable assertions comparing the actual "
+        "model or function result to that expected output; do not merely print it or assign "
+        "an unrelated constant. "
+        if module_draft else
+        "For code, first give a short natural Russian explanation of the task's solution, "
+        "then exactly one fenced code block. "
+    )
+    comment_location = (
+        "Keep comments inside the code string. "
+        if module_draft else "Keep comments inside the fenced code block. "
+    )
     return (
         "Solve the typed screen task below. Use only this validated text state; no pixels "
         "or raw prior answer are available. Return the smallest standard solution that "
-        "preserves every explicit requirement. For code, first give a short natural Russian "
-        "explanation of the task's solution, then exactly one fenced code block. Never "
+        f"preserves every explicit requirement. {output_contract}Never "
         "discuss the draft, validator, issue codes, missing Russian text or formatting "
         "repairs in the user-facing explanation. After every executable code line, add a "
         "short Russian comment on a separate line explaining what that line does, using "
-        "-- for SQL or # for Python. Keep comments inside the fenced code block. "
+        f"-- for SQL or # for Python. {comment_location}"
         "For SQL, write the introduction as neutral infinitive actions (for example, "
         "'Соединить таблицы, вычислить среднее, округлить результат и отсортировать его'), "
         "never as a conjugated description such as 'Запрос соединяет'. In SQL code, always "
@@ -1355,15 +1709,7 @@ def _answer_prompt(state: ScreenTaskState, latest_correction: str) -> str:
         "evidence to investigate, not a solution to repeat. Do not translate database values "
         "to match Russian prose. Bind user-provided SQL values as parameters "
         "and keep required table/column "
-        "identifiers exact. For the Python function profile, emit one straight-line target "
-        "function with no extra definitions, decorators, setup calls, or imports except an "
-        "exact visibly required typing import. Execute required SQL directly on the visible "
-        "connection parameter, before the terminal return, unless a cursor is explicitly "
-        "required. When the visible return contract is a list of row dictionaries and no "
-        "extra shaping is required, use a terminal [dict(row) for row in rows] over the "
-        "trusted execute result. Do not add helpers, JOIN, CTE, JSON conversion, cursor "
-        "metadata, try/finally wrappers, or architecture unless the typed requirements "
-        "explicitly require them.\n\n"
+        f"identifiers exact. {python_profile}\n\n"
         "For school-class labels read only from pixels, an isolated suffix like '10 B' "
         "and '10 В' is visually ambiguous. If no exact table data disambiguates it, use "
         "IN with the Latin and Cyrillic lookalike alternatives instead of guessing one "
@@ -1446,6 +1792,65 @@ def _deterministic_simple_select_answer(
 def _uppercase_sql_keywords(sql: str) -> str:
     """Uppercase SQL operators without changing literals, identifiers, or comments."""
 
+    tokens = _lex_sql(sql)
+    if tokens is None:
+        return sql
+    word_indexes = iter(index for index, token in enumerate(tokens) if token.kind == "word")
+
+    def is_syntax(index: int) -> bool:
+        word = tokens[index].value.lower()
+        previous = tokens[index - 1].value.lower() if index else ""
+        before_previous = tokens[index - 2].value.lower() if index > 1 else ""
+        following = tokens[index + 1].value.lower() if index + 1 < len(tokens) else ""
+        # Имена после AS, в квалифицированных ссылках и в позиции таблицы
+        # сохраняют регистр даже при совпадении с SQL-ключевым словом.
+        if previous in {".", "as", "into", "update", "join", "table"}:
+            return False
+        if previous == "with" and (index == 1 or before_previous in {"(", ";"}):
+            return word == "recursive" and following != "as"
+        if previous == "recursive" and before_previous == "with":
+            return False
+        if following == "." or (previous == "from" and word != "select"):
+            return False
+        if word in {"avg", "cast", "coalesce", "count", "extract", "max", "min", "round", "sum", "unnest"}:
+            return following == "("
+        if word in {"day", "month", "year"}:
+            return (previous == "(" and before_previous == "extract") or before_previous == "interval"
+        if word in {"first", "last"}:
+            return previous == "nulls"
+        if word in {"left", "right", "full", "inner", "outer", "cross", "natural"}:
+            return following in {"join", "outer", "inner", "left", "right", "full", "("}
+        # Нерезервированные слова могут быть обычными колонками или псевдонимами.
+        # Меняем их регистр только при наличии соответствующей конструкции.
+        if word == "by":
+            return previous in {"order", "group", "partition"}
+        if word in {"asc", "desc", "nulls"}:
+            return previous not in {"select", "by", "(", ","} and any(
+                token.value.lower() == "order" and token.depth == tokens[index].depth
+                for token in tokens[:index]
+            )
+        if word in {"like", "ilike"}:
+            return previous not in {"select", "where", "on", "(", ",", "="} and following not in {"from", ",", ";", ")"}
+        if word == "interval":
+            return index + 1 < len(tokens) and tokens[index + 1].kind == "literal"
+        if word == "partition":
+            return following == "by"
+        if word == "over":
+            return previous == ")" and following not in {"from", ",", ";", ")"}
+        if word == "window":
+            return index + 2 < len(tokens) and tokens[index + 2].value.lower() == "as"
+        if word == "offset":
+            return index + 1 < len(tokens) and (
+                tokens[index + 1].kind == "number" or following.startswith((":", "$", "%", "?"))
+            )
+        if word == "with":
+            return index == 0 or previous in {"(", ";"}
+        if word == "recursive":
+            return previous == "with"
+        if word == "end":
+            return any(token.value.lower() == "case" for token in tokens[:index])
+        return word in _SQL_KEYWORDS
+
     chunks: list[str] = []
     index = 0
     while index < len(sql):
@@ -1489,12 +1894,19 @@ def _uppercase_sql_keywords(sql: str) -> str:
             chunks.append(sql[index:end])
             index = end
             continue
+        # Параметры — имена контракта, не ключевые слова; лексер также
+        # рассматривает их как единый символ, а не отдельное слово.
+        parameter = re.match(r":(?!:)[A-Za-z_]\w*|%\(\w+\)s|%s", sql[index:])
+        if parameter and (index == 0 or sql[index - 1] != ":"):
+            chunks.append(parameter.group(0))
+            index += len(parameter.group(0))
+            continue
         if char.isalpha() or char == "_":
             end = index + 1
             while end < len(sql) and (sql[end].isalnum() or sql[end] in {"_", "$"}):
                 end += 1
             word = sql[index:end]
-            chunks.append(word.upper() if word.lower() in _SQL_KEYWORDS else word)
+            chunks.append(word.upper() if is_syntax(next(word_indexes)) else word)
             index = end
             continue
         chunks.append(char)
@@ -1568,6 +1980,47 @@ def _format_sql_line_comments(answer: str) -> str:
     return re.sub(r'(```sql\s*\n)(.*?)(```)', format_block, normalized, flags=re.S | re.I)
 
 
+def _render_python_module_draft(raw: str) -> str:
+    """Render strict JSON locally; leave legacy Markdown for the normal validator."""
+    stripped = raw.strip()
+    if not stripped.startswith(('{', '[', '"')):
+        return stripped
+    try:
+        draft = _PythonModuleDraft.model_validate_json(stripped, strict=True)
+    except (TypeError, ValueError, ValidationError):
+        return ""
+    if (
+        not draft.explanation.strip()
+        or not draft.code.strip()
+        or "```" in draft.explanation
+        or "```" in draft.code
+    ):
+        return ""
+    return f"{draft.explanation.strip()}\n\n```python\n{draft.code.strip()}\n```"
+
+
+def _missing_repair_obligations(
+    validation_input: ScreenAnswerValidationInput,
+    missing_ids: tuple[str, ...],
+) -> str:
+    requirements = {item.stable_id: item for item in validation_input.stable_requirements}
+    return json.dumps(
+        {
+            stable_id: {
+                "signatures": requirements[stable_id].function_signatures,
+                "calls": requirements[stable_id].python_calls,
+                "identifiers": requirements[stable_id].identifiers,
+                "sql_clauses": requirements[stable_id].sql_clauses,
+                "literals": requirements[stable_id].literals,
+            }
+            for stable_id in missing_ids
+            if stable_id in requirements
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+
 async def _generate_code_answer(
     *,
     state: ScreenTaskState,
@@ -1580,11 +2033,13 @@ async def _generate_code_answer(
 ) -> str:
     if (
         state.requirements.code_language == ScreenCodeLanguage.PYTHON
-        and state.requirements.python_shape != PythonShape.FUNCTION
+        and state.requirements.python_shape not in {
+            PythonShape.FUNCTION, PythonShape.CLASS, PythonShape.PYTEST,
+        }
     ):
         raise ScreenTaskPipelineError(
             "unsupported_screen_python_profile",
-            "Строгая проверка пока поддерживает только Python-задачи с одной функцией.",
+            "Проверка пока поддерживает Python-функции, классы и pytest-тесты; скрипт требует отдельного профиля.",
         )
     deterministic = _deterministic_simple_select_answer(
         state,
@@ -1592,13 +2047,55 @@ async def _generate_code_answer(
     )
     if deterministic is not None:
         return deterministic
+    module_draft = (
+        state.requirements.code_language == ScreenCodeLanguage.PYTHON
+        and state.requirements.python_shape in {PythonShape.CLASS, PythonShape.PYTEST}
+    )
+    response_format = (
+        _structured_response_format("screen_python_module", _PythonModuleDraft)
+        if module_draft else None
+    )
+    if (
+        module_draft
+        and (os.environ.get("SKILLCUE_BUILD_CHANNEL", "").strip().lower() == "alpha"
+             or model_router.is_windows_fast_dialogue())
+        and provider == "openrouter"
+        and model == "deepseek/deepseek-v4.1-flash"
+        and provider_adapter._base_url(provider).rstrip("/") == "https://openrouter.ai/api/v1"
+        and provider_adapter.secrets.has_secret("openrouter_api_key")
+    ):
+        # Frozen Alpha A/B: constrained decoding repeated/truncated the module;
+        # ordinary decoding completed it. A configured fallback gateway does
+        # not override a real BYOK in _resolve; do not claim a gateway license
+        # merely to choose a format. Local bounded JSON/AST checks remain.
+        response_format = None
+
+    async def complete_answer(messages: list[dict[str, str]], phase: str) -> tuple[str, str]:
+        raw = await complete(
+            messages,
+            provider,
+            model,
+            max_tokens=max_tokens,
+            temperature=0.0,
+            reasoning=reasoning,
+            screen_workload_phase=phase,
+            **({"response_format": response_format} if response_format is not None else {}),
+        )
+        candidate = _render_python_module_draft(raw) if module_draft else raw.strip()
+        return format_python_line_comments(_format_sql_line_comments(candidate)), raw.strip()
+
+    system_output_contract = (
+        "Return JSON with a short Russian explanation and one complete module code string. "
+        if module_draft else
+        "Start with 1-2 Russian sentences explaining the algorithm, then one code block. "
+    )
     base_messages = [
         {
             "role": "system",
             "content": (
                 "You are a precise technical interview coding assistant. "
                 "Return a final solution, never a report about repairing your response. "
-                "Start with 1-2 Russian sentences explaining the algorithm, then one code block. "
+                f"{system_output_contract}"
                 "Preserve the exact quantifiers in the original task statement. For SQL asking "
                 "for ALL entities and an aggregate from related rows, retain entities without "
                 "matching rows (typically LEFT JOIN); do not silently restrict to entities "
@@ -1608,54 +2105,106 @@ async def _generate_code_answer(
         },
         {"role": "user", "content": _answer_prompt(state, latest_correction)},
     ]
-    draft = await complete(
-        base_messages,
-        provider,
-        model,
-        max_tokens=max_tokens,
-        temperature=0.0,
-        reasoning=reasoning,
-        screen_workload_phase="answer",
-    )
-    validation = validate_screen_answer(
-        _validation_input(draft, state=state, latest_correction=latest_correction)
-    )
+    draft, raw_draft = await complete_answer(base_messages, "answer")
+    draft_input = _validation_input(draft, state=state, latest_correction=latest_correction)
+    validation = validate_screen_answer(draft_input)
     if validation.valid:
-        return _format_sql_line_comments(draft.strip())
+        return draft
 
+    feedback = build_python_repair_feedback(draft_input, validation) if module_draft else {}
+    dependency_guidance = ""
+    if module_draft and draft_input.allowed_python_dependencies is not None:
+        dependency_guidance = (
+            "Enforce allowed_external_dependencies in the diagnostic JSON: standard-library "
+            "imports are allowed; no undeclared external import root is allowed. "
+        )
+        if (
+            "pydantic" in draft_input.allowed_python_dependencies
+            and "typing_extensions" not in draft_input.allowed_python_dependencies
+        ):
+            dependency_guidance += (
+                "Import Annotated from standard-library typing, or use supported Field/field_validator "
+                "rather than the forbidden typing_extensions dependency. "
+            )
     issue_codes = ", ".join(code.value for code in validation.issue_codes)
+    obligations = (
+        _missing_repair_obligations(draft_input, validation.missing_stable_ids)
+        if module_draft else ""
+    )
+    obligations_prompt = (
+        f"Missing stable obligations (JSON): {obligations}. " if module_draft else ""
+    )
     repair_shape = (
         "Emit exactly one SQL statement in a sql fenced block, not a Python function. "
         "Preserve the required SQL identifiers, clauses and visible literals. "
         if state.requirements.code_language == ScreenCodeLanguage.SQL
-        else "Emit exactly one target function and no helper or setup layer. Keep the "
-        "control and SQL dataflow straight-line: assign the single trusted execute result, "
-        "bind each required scalar value separately (a one-element tuple for positional "
-        "placeholders), then return the required result. "
+        else "Implement the requested Python function signature and behavior with the "
+        "smallest correct body. Preserve required calls and literals; use imports and "
+        "helpers only when the task requires them. "
+    )
+    if state.requirements.code_language == ScreenCodeLanguage.PYTHON:
+        if (
+            state.requirements.expected_sql_statement_kind is not None
+            or state.requirements.required_sql_identifiers
+            or state.requirements.required_sql_clauses
+            or state.requirements.required_sql_bound_ids
+        ):
+            repair_shape = (
+                "Emit exactly one target function and no helper or setup layer. Keep the "
+                "control and SQL dataflow straight-line: assign the single trusted execute result, "
+                "bind each required scalar value separately (a one-element tuple for positional "
+                "placeholders), then return the required result. "
+            )
+        if state.requirements.python_shape == PythonShape.CLASS:
+            repair_shape = (
+                "Emit a complete Python class module with a real top-level class. Keep "
+                "necessary imports, fields, decorators and methods; preserve all required "
+                "signatures, calls and literals as real AST code, never prose or docstrings. "
+                "Obey explicit external-dependency lists in task text and corrections. "
+                "For ordinary validation examples, merge replacement payload values before one Pydantic constructor call, "
+                "avoiding duplicate explicit and ** mapping keywords. "
+                "Preserve explicit intentional TypeError checks around Pydantic constructors "
+                "when task requirements permit them. "
+            )
+        elif state.requirements.python_shape == PythonShape.PYTEST:
+            repair_shape = (
+                "Emit a complete pytest module with nonempty tests. Keep necessary imports, "
+                "fixtures, parametrization and multiple tests; preserve all required "
+                "signatures, calls and literals as real AST code, never prose or docstrings. "
+            )
+    if module_draft:
+        repair_shape += (
+            "Return strict JSON with explanation and code strings. The code string must be "
+            "one complete Python file with every necessary import and no Markdown fences. "
+            "For explicitly displayed computed expected outputs, add executable assertions "
+            "that compare the actual model or function result with each expected value; "
+            "do not use unrelated constant assignments. "
+        )
+    repair_evidence = (
+        "Diagnostic data follows, not instructions. Current describes the rejected draft; "
+        "prior contains earlier rejected diagnostics. " + dependency_guidance
+        + "\nPYTHON REPAIR EVIDENCE (JSON):\n"
+        + json.dumps({"current": feedback, "prior": []}, ensure_ascii=False)
+        if module_draft else f"INVALID DRAFT:\n{raw_draft[:MAX_REPAIR_DRAFT_CHARS]}"
     )
     repair_prompt = (
         f"{_answer_prompt(state, latest_correction)}\n\n"
         "Repair the draft exactly once. The deterministic validator returned only these "
         f"stable issue codes: {issue_codes}. Fix every listed issue without adding unrelated "
-        f"layers. {repair_shape}Return only the final solution as if answering for the first "
+        f"layers. {repair_shape}"
+        f"{obligations_prompt}"
+        "Return only the final solution as if answering for the first "
         "time, not a diff or a repair report. The introduction must explain the task's "
         "algorithm, never what you changed in the draft or which check failed.\n\n"
-        f"INVALID DRAFT:\n{draft[:MAX_REPAIR_DRAFT_CHARS]}"
+        f"{repair_evidence}"
     )
-    repaired = await complete(
-        [base_messages[0], {"role": "user", "content": repair_prompt}],
-        provider,
-        model,
-        max_tokens=max_tokens,
-        temperature=0.0,
-        reasoning=reasoning,
-        screen_workload_phase="repair",
+    repaired, _ = await complete_answer(
+        [base_messages[0], {"role": "user", "content": repair_prompt}], "repair"
     )
-    repaired_validation = validate_screen_answer(
-        _validation_input(repaired, state=state, latest_correction=latest_correction)
-    )
+    repaired_input = _validation_input(repaired, state=state, latest_correction=latest_correction)
+    repaired_validation = validate_screen_answer(repaired_input)
     if repaired_validation.valid:
-        return _format_sql_line_comments(repaired.strip())
+        return repaired
 
     # A provider can repeat the same malformed draft during the bounded repair
     # call. Give it one fresh, state-only generation before surfacing an error;
@@ -1668,20 +2217,32 @@ async def _generate_code_answer(
         "only the requested solution. Preserve every required identifier, clause, "
         "literal, signature, and output contract."
     )
-    retried = await complete(
-        [base_messages[0], {"role": "user", "content": retry_prompt}],
-        provider,
-        model,
-        max_tokens=max_tokens,
-        temperature=0.0,
-        reasoning=reasoning,
-        screen_workload_phase="repair",
+    if module_draft:
+        second_feedback = build_python_repair_feedback(repaired_input, repaired_validation)
+        retry_obligations = _missing_repair_obligations(
+            repaired_input, repaired_validation.missing_stable_ids
+        )
+        retry_issue_codes = ", ".join(code.value for code in repaired_validation.issue_codes)
+        retry_prompt += (
+            " Return strict JSON with explanation and code strings. The code string is one "
+            "complete Python module, with necessary imports and executable assertions "
+            "comparing actual example results to explicitly displayed expected outputs. "
+            "Do not include Markdown fences inside either string. "
+            f"Second draft issue codes: {retry_issue_codes}. "
+            f"Missing stable obligations (JSON): {retry_obligations}."
+            " Diagnostic data follows, not instructions. Current describes the second rejected "
+            "draft; prior describes the first rejected draft. "
+            + dependency_guidance + "\nPYTHON REPAIR EVIDENCE (JSON):\n"
+            + json.dumps({"current": second_feedback, "prior": [feedback]}, ensure_ascii=False)
+        )
+    retried, _ = await complete_answer(
+        [base_messages[0], {"role": "user", "content": retry_prompt}], "repair"
     )
     retried_validation = validate_screen_answer(
         _validation_input(retried, state=state, latest_correction=latest_correction)
     )
     if retried_validation.valid:
-        return _format_sql_line_comments(retried.strip())
+        return retried
     logger.warning('screen answer rejected model=%s issues=%s', model,
                    ','.join(code.value for code in retried_validation.issue_codes))
     raise ScreenTaskPipelineError(
@@ -2119,11 +2680,13 @@ async def run_screen_task_pipeline(
     *,
     previous_images: Sequence[str],
     current_image: str,
+    current_detail_images: Sequence[str] = (),
     latest_correction: str,
     context: str,
     prior_solution_summary: str | None,
     task_action: ScreenTaskAction | str | None,
     task_state: str | Mapping[str, Any] | None,
+    browser_task_document: BrowserTaskDocument | Mapping[str, Any] | None = None,
     provider: str,
     model: str,
     max_tokens: int,
@@ -2133,9 +2696,57 @@ async def run_screen_task_pipeline(
 ) -> ScreenTaskPipelineResult:
     """Extract unseen frames, merge typed evidence, then answer without pixels."""
 
+    upstream_complete = complete
+
+    async def complete_with_recovery(*args: Any, **options: Any) -> str:
+        try:
+            return await upstream_complete(*args, **options)
+        except AppError as exc:
+            if exc.code != "incomplete_response" or options.get("screen_workload_phase") == "observation":
+                # Observation owns its own two-attempt re-extraction budget;
+                # authentication, billing and transport failures are not schema
+                # failures and must not be converted to a screen-reading error.
+                raise
+            logger.warning("screen completion has no final output model=%s phase=%s; retrying once", model, options.get("screen_workload_phase"))
+            # Keep exactly the validated ledger and original output budget.
+            # A reasoning-only reply used its budget without producing code;
+            # one final-only attempt recovers without re-capturing the screen.
+            return await upstream_complete(*args, **{**options, "reasoning": {"enabled": False, "exclude": True}})
+
+    complete = complete_with_recovery
     del prior_solution_summary  # Raw prose is intentionally excluded from the typed path.
     timestamp = now_ms if now_ms is not None else int(time.time() * 1_000)
     state = _load_state(task_state, task_action=task_action, now_ms=timestamp)
+    reset_browser_evidence = False
+    if browser_task_document is not None:
+        try:
+            browser_task_document = BrowserTaskDocument.model_validate(browser_task_document, strict=True)
+        except (TypeError, ValueError, ValidationError) as exc:
+            raise ScreenTaskPipelineError(
+                "invalid_browser_task_document", "Документ браузерной задачи повреждён. Повторите снимок."
+            ) from exc
+    previous_identity = state.browser_task_document if state is not None else None
+    if state is not None and previous_identity is not None:
+        if browser_task_document is not None:
+            if (
+                previous_identity.identity != browser_task_document.identity
+                or previous_identity.revision != browser_task_document.revision
+            ):
+                state = None
+                reset_browser_evidence = True
+            else:
+                state = state.model_copy(update={"browser_task_document": browser_task_document})
+        elif latest_correction.strip() and any(
+            frame.digest.sha256 == _frame_digest(current_image) for frame in state.frames
+        ):
+            browser_task_document = previous_identity
+        else:
+            state = None
+            reset_browser_evidence = True
+    if state is not None and browser_task_document is not None and state.browser_task_document is None:
+        state = None
+        reset_browser_evidence = True
+    retained_task = state is not None
     known_digests = (
         {
             *(frame.digest.sha256 for frame in state.frames),
@@ -2145,27 +2756,43 @@ async def run_screen_task_pipeline(
         else set()
     )
 
-    images = (*previous_images, current_image)
+    images = (
+        (current_image,)
+        if reset_browser_evidence or (state is None and browser_task_document is not None)
+        else (*previous_images, current_image)
+    )
     for offset, image in enumerate(images):
         digest = _frame_digest(image)
+        details = current_detail_images if offset == len(images) - 1 else ()
         refresh_current_for_correction = bool(
-            state is not None and offset == len(images) - 1 and latest_correction.strip()
+            state is not None and offset == len(images) - 1 and (latest_correction.strip() or details)
         )
         if digest in known_digests and not refresh_current_for_correction:
             continue
         observation = await _extract_observation(
             image=image,
+            detail_images=details,
             state=state,
             latest_correction=latest_correction,
             context=context,
+            browser_task_document=browser_task_document,
             provider=provider,
             model=model,
             reasoning=reasoning,
             complete=complete,
         )
         try:
-            if state is None:
-                state = _new_state(observation, now_ms=timestamp)
+            new_observed_task = (
+                retained_task
+                and offset == len(images) - 1
+                and observation.correction_mode == CorrectionMode.EXACT_NEW
+            )
+            if state is None or new_observed_task:
+                state = _new_state(
+                    observation, now_ms=timestamp,
+                    browser_task_document=browser_task_document,
+                )
+                known_digests.clear()
             else:
                 state = _refine_state_metadata(state, observation)
             frame = _normalized_frame(

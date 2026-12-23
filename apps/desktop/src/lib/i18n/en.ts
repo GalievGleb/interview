@@ -809,6 +809,17 @@ export const en: Record<I18nKey, string> = {
   'overlay.copiedTick': 'Copied ✓',
   'overlay.forceRequest': 'Latest question · Assist',
   'overlay.forceUnavailable': 'No new phrase to send',
+  'overlay.screenDetailsUnavailable': 'Screen details are unavailable. The answer uses the overview image; small text may be harder to read.',
+  'overlay.browserTaskPartial': 'Chrome task text is partial. The answer uses the available text and screenshot.',
+  'overlay.browserMissingStatement': 'Missing: full task statement.',
+  'overlay.browserMissingSchema': 'Missing: graphical schema relationships.',
+  'overlay.browserEmptySection': 'A task section or editor is empty.',
+  'overlay.browserMissingEditor': 'Full editor content is unavailable.',
+  'overlay.browserUnsupportedSection': 'A task section uses an unsupported format.',
+  'overlay.browserMissingFrame': 'Embedded page content is unavailable.',
+  'overlay.browserMissingSections': 'No readable task sections were found.',
+  'overlay.browserDocumentLimit': 'Some content exceeds capture limits.',
+  'overlay.browserTaskUnavailable': 'Chrome task text is unavailable. The answer uses the screenshot.',
   'overlay.me': 'Me',
   'overlay.interviewer': 'Interviewer',
   'overlay.meColon': 'Me: ',
@@ -912,6 +923,8 @@ export const en: Record<I18nKey, string> = {
   'overlay.transcriptEmpty': 'Start recording (● in the pill) — lines will appear here.',
   'overlay.sourceHealth.systemSilent':
     'No system audio detected. On macOS, check Screen & System Audio Recording access.',
+  'overlay.sourceHealth.systemFailed':
+    'System audio disconnected: the other person on the computer is not being recorded. Check the audio source, then stop and restart recording.',
 
   'common.error': 'Error',
   'common.open': 'Open',
@@ -986,6 +999,10 @@ export const en: Record<I18nKey, string> = {
   'backup.cancel': 'Do not restore',
   'backup.restarting': 'Data restored. SkillCue is restarting…',
   'backup.error': 'The backup could not be processed.',
+  'backup.restartFailed': 'Data restored, but restart failed. Keep this window open and retry restart.',
+  'backup.retryRestart': 'Restart SkillCue',
+  'backup.recoveryRequired': 'Settings could not be fully restored. Download the previous settings for recovery before closing this window.',
+  'backup.downloadRecovery': 'Download previous settings',
 
   // Settings — sidebar (help/quit)
   'settings.report.collecting': 'Collecting report…',
@@ -1229,6 +1246,10 @@ export const en: Record<I18nKey, string> = {
   'license.plan.max': 'Max — everything included',
   'license.activated': 'Licence activated',
   'license.activateError': 'Could not activate the key',
+  'license.accountMismatch': 'This key belongs to another account. Sign in with the email the key was issued to.',
+  'license.signInRequired': 'Sign in to the account the key was issued to and try activation again.',
+  'license.invalidKey': 'The key is invalid or has expired.',
+  'license.syncFailed': 'Could not install the paid licence. Check your connection and try activation again.',
   'license.trialLeftPre': 'Trial ·',
   'license.trialLeftPost': 'min of live left',
   'license.trialEnded': 'Trial minutes have ended',

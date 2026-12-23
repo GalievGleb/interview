@@ -1,4 +1,5 @@
 import type { SttProviderDiagnostics } from '@interview/shared';
+import { accountApi } from './accountApi';
 import { notifyCandidateSourcesChanged } from './liveAnswerMemory';
 import {
   AiSettings,
@@ -11,7 +12,9 @@ import {
   parseOpaqueScreenTaskState,
   type OpaqueScreenTaskState,
 } from './screenTaskStateMemory';
-import { parseInterviewStreamEvent } from './streamInterviewEvent';
+import { parseInterviewStreamEvent, type InterviewDeliveryContract } from './streamInterviewEvent';
+import { requiresInterviewCodeDelivery } from './liveCodeDelivery';
+import type { BrowserTaskDocument } from '../../electron/browserTaskDocument';
 
 export interface SttSettingsDto {
   engine: 'openai-mini';
@@ -110,6 +113,7 @@ const LONG_REQUEST_TIMEOUT_MS = 180_000;
 // Первый токен обычно приходит за 1–3 с; 25 с покрывает медленную модель, но
 // ловит зависший сервер/сеть до того, как суфлёр «застрянет» на всю сессию.
 const STREAM_IDLE_TIMEOUT_MS = 25_000;
+const INTERVIEW_STREAM_OVERALL_TIMEOUT_MS = 90_000;
 // Оценка ответа — тяжёлый структурный LLM-вызов (резюме+вакансия+ответ+рубрика →
 // детальный разбор с баллами). 15 с было слишком жёстко: медленная модель или
 // секунда лага провайдера роняли КАЖДУЮ оценку в локальный фолбэк. Это не live-
@@ -222,34 +226,102 @@ function sseChatStream(
   const watchdog = createIdleWatchdog(controller);
   let settled = false;
   let cancelled = false;
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  let readerCleanupStarted = false;
+  const releaseReader = (activeReader: ReadableStreamDefaultReader<Uint8Array>): void => {
+    if (reader !== activeReader) return;
+    reader = null;
+    try {
+      activeReader.releaseLock();
+    } catch {
+      // A rejecting/late producer must not turn stream cleanup into a UI error.
+    }
+  };
+  const cancelReader = (): void => {
+    const activeReader = reader;
+    if (!activeReader || readerCleanupStarted) return;
+    readerCleanupStarted = true;
+    let cancellation: Promise<void>;
+    try {
+      cancellation = activeReader.cancel();
+    } catch {
+      releaseReader(activeReader);
+      return;
+    }
+    // Settlement is deliberately not chained to producer cancellation: a
+    // misbehaving source may never resolve cancel(), but the UI must unblock.
+    void cancellation
+      .catch(() => undefined)
+      .then(() => releaseReader(activeReader));
+  };
+  const cancelResponseBody = (bodyStream: ReadableStream<Uint8Array> | null): void => {
+    if (!bodyStream) return;
+    try {
+      void bodyStream.cancel().catch(() => undefined);
+    } catch {
+      // The response may already have been closed by the transport.
+    }
+  };
   const settleDone = (meta?: SseDoneMetadata): boolean => {
     if (settled || cancelled) return false;
     settled = true;
-    (handlers.onDone as (value?: SseDoneMetadata) => void)(meta);
+    watchdog.disarm();
+    try {
+      (handlers.onDone as (value?: SseDoneMetadata) => void)(meta);
+    } finally {
+      cancelReader();
+    }
     return true;
   };
   const settleError = (message: string, code?: string, meta?: SseDoneMetadata): boolean => {
     if (settled || cancelled) return false;
     settled = true;
-    if (meta) handlers.onError(message, code, meta);
-    else if (code) handlers.onError(message, code);
-    else handlers.onError(message);
+    watchdog.disarm();
+    try {
+      if (meta) handlers.onError(message, code, meta);
+      else if (code) handlers.onError(message, code);
+      else handlers.onError(message);
+    } finally {
+      cancelReader();
+    }
     return true;
   };
+  const handleAbort = (): void => {
+    if (watchdog.state.timedOut) {
+      settleError('Ответ не пришёл вовремя — соединение зависло. Повторите.');
+    } else {
+      cancelReader();
+    }
+  };
+  controller.signal.addEventListener('abort', handleAbort, { once: true });
   void (async () => {
     try {
       watchdog.arm();
+      const headers = { 'Content-Type': 'application/json', ...(await authHeaders()) };
+      if (cancelled || controller.signal.aborted) return;
       const resp = await fetch(`${API_URL}${path}`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...(await authHeaders()) },
+        headers,
         body: JSON.stringify(body),
         signal: controller.signal,
       });
-      if (!resp.ok || !resp.body) {
-        settleError(`Ошибка ${resp.status}`);
+      if (cancelled || controller.signal.aborted) {
+        cancelResponseBody(resp.body);
         return;
       }
-      const reader = resp.body.getReader();
+      if (!resp.ok || !resp.body) {
+        try {
+          settleError(`Ошибка ${resp.status}`);
+        } finally {
+          cancelResponseBody(resp.body);
+        }
+        return;
+      }
+      reader = resp.body.getReader();
+      if (cancelled || controller.signal.aborted) {
+        cancelReader();
+        return;
+      }
       const decoder = new TextDecoder();
       let buffer = '';
       const processLine = (line: string): boolean => {
@@ -307,8 +379,9 @@ function sseChatStream(
       };
       for (;;) {
         const { done, value } = await reader.read();
-        watchdog.arm();
+        if (settled || cancelled) return;
         if (done) break;
+        watchdog.arm();
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split('\n');
         buffer = lines.pop() ?? '';
@@ -329,34 +402,175 @@ function sseChatStream(
       }
     } finally {
       watchdog.disarm();
+      controller.signal.removeEventListener('abort', handleAbort);
+      const activeReader = reader;
+      cancelReader();
+      if (activeReader) releaseReader(activeReader);
     }
   })();
   return () => {
+    if (cancelled) return;
     cancelled = true;
+    watchdog.disarm();
     controller.abort();
+    cancelReader();
   };
 }
 
 type RequestOptions = RequestInit & { timeoutMs?: number };
 
-async function fetchWithTimeout(path: string, options: RequestOptions = {}): Promise<Response> {
-  const { timeoutMs = REQUEST_TIMEOUT_MS, signal: userSignal, ...rest } = options;
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), timeoutMs);
-  if (userSignal) {
-    userSignal.addEventListener('abort', () => controller.abort(), { once: true });
+interface ResponseBodyConsumer {
+  json: <T>() => Promise<T>;
+  blob: () => Promise<Blob>;
+}
+
+function requestTimeoutError(timeoutMs: number, cause?: unknown): Error {
+  return new Error(
+    timeoutMs <= REQUEST_TIMEOUT_MS
+      ? 'SkillCue не ответил вовремя. Повторите действие через пару секунд.'
+      : 'Операция заняла слишком много времени — попробуйте ещё раз',
+    cause === undefined ? undefined : { cause },
+  );
+}
+
+function callerAbortError(signal: AbortSignal): Error {
+  return signal.reason instanceof Error
+    ? signal.reason
+    : new DOMException('The operation was aborted.', 'AbortError');
+}
+
+function mergeAuthHeaders(headers: HeadersInit | undefined, token: string): HeadersInit {
+  const tokenHeader: Record<string, string> = token ? { 'X-SkillCue-Token': token } : {};
+  if (!headers || (!Array.isArray(headers) && !(headers instanceof Headers))) {
+    return { ...tokenHeader, ...(headers ?? {}) };
   }
-  try {
-    return await fetch(`${API_URL}${path}`, { ...rest, signal: controller.signal });
-  } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') {
-      throw new Error(
-        timeoutMs <= REQUEST_TIMEOUT_MS
-          ? 'SkillCue не ответил вовремя. Повторите действие через пару секунд.'
-          : 'Операция заняла слишком много времени — попробуйте ещё раз',
-        { cause: err },
-      );
+  const merged = new Headers(tokenHeader);
+  new Headers(headers).forEach((value, key) => merged.set(key, value));
+  return merged;
+}
+
+async function fetchWithTimeout<T>(
+  path: string,
+  options: RequestOptions,
+  consume: (response: Response, body: ResponseBodyConsumer) => Promise<T>,
+): Promise<T> {
+  const { timeoutMs = REQUEST_TIMEOUT_MS, signal: userSignal, headers, ...rest } = options;
+  if (userSignal?.aborted) throw callerAbortError(userSignal);
+
+  const controller = new AbortController();
+  let response: Response | null = null;
+  let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  let interruption: Error | null = null;
+  let rejectInterruption!: (error: Error) => void;
+  const interrupted = new Promise<never>((_resolve, reject) => {
+    rejectInterruption = reject;
+  });
+
+  const releaseReader = (reader: ReadableStreamDefaultReader<Uint8Array>): void => {
+    if (activeReader === reader) activeReader = null;
+    try {
+      reader.releaseLock();
+    } catch {
+      // A cancelled or failed body may already have released its reader.
     }
+  };
+  const cancelResponseBody = (target: Response): void => {
+    const reader = activeReader;
+    if (reader) {
+      activeReader = null;
+      try {
+        void reader.cancel().catch(() => undefined);
+      } catch {
+        // The body may already be closed by the transport.
+      }
+      releaseReader(reader);
+      return;
+    }
+    if (!target.body || target.body.locked) return;
+    try {
+      void target.body.cancel().catch(() => undefined);
+    } catch {
+      // The body may already be closed by the transport.
+    }
+  };
+  const interrupt = (error: Error): void => {
+    if (interruption) return;
+    interruption = error;
+    controller.abort(error);
+    if (response) cancelResponseBody(response);
+    rejectInterruption(error);
+  };
+  const handleUserAbort = (): void => {
+    if (userSignal) interrupt(callerAbortError(userSignal));
+  };
+  userSignal?.addEventListener('abort', handleUserAbort, { once: true });
+  const timeout = setTimeout(() => interrupt(requestTimeoutError(timeoutMs)), timeoutMs);
+
+  const operation = (async (): Promise<T> => {
+    const token = await getApiToken();
+    if (interruption) throw interruption;
+
+    const fetched = await fetch(`${API_URL}${path}`, {
+      ...rest,
+      headers: mergeAuthHeaders(headers, token),
+      signal: controller.signal,
+    });
+    response = fetched;
+    if (interruption) {
+      cancelResponseBody(fetched);
+      throw interruption;
+    }
+
+    let bytesPromise: Promise<Uint8Array> | null = null;
+    const readBytes = (): Promise<Uint8Array> => {
+      if (bytesPromise) return bytesPromise;
+      bytesPromise = (async () => {
+        if (!fetched.body) return new Uint8Array();
+        const reader = fetched.body.getReader();
+        activeReader = reader;
+        const chunks: Uint8Array[] = [];
+        let length = 0;
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            chunks.push(value);
+            length += value.byteLength;
+          }
+        } finally {
+          releaseReader(reader);
+        }
+        const bytes = new Uint8Array(length);
+        let offset = 0;
+        for (const chunk of chunks) {
+          bytes.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+        return bytes;
+      })();
+      return bytesPromise;
+    };
+    const body: ResponseBodyConsumer = {
+      async json<Value>() {
+        const bytes = await readBytes();
+        return JSON.parse(new TextDecoder().decode(bytes)) as Value;
+      },
+      async blob() {
+        const bytes = await readBytes();
+        const buffer = new ArrayBuffer(bytes.byteLength);
+        new Uint8Array(buffer).set(bytes);
+        return new Blob([buffer], {
+          type: fetched.headers.get('Content-Type') ?? '',
+        });
+      },
+    };
+    return consume(fetched, body);
+  })();
+
+  try {
+    return await Promise.race([operation, interrupted]);
+  } catch (err) {
+    if (interruption) throw interruption;
     // `fetch` бросает TypeError при сетевом сбое (соединение отклонено). Обычно
     // это первые секунды после старта, пока бэкенд ещё поднимается — показываем
     // человекочитаемую причину вместо сырого «Failed to fetch».
@@ -369,6 +583,7 @@ async function fetchWithTimeout(path: string, options: RequestOptions = {}): Pro
     throw err;
   } finally {
     clearTimeout(timeout);
+    userSignal?.removeEventListener('abort', handleUserAbort);
   }
 }
 
@@ -584,27 +799,26 @@ export interface DevelopmentProfile {
 }
 
 async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
-  const { timeoutMs, ...fetchOptions } = options;
-  const resp = await fetchWithTimeout(path, {
+  const { headers, ...fetchOptions } = options;
+  return fetchWithTimeout(path, {
+    ...fetchOptions,
     headers: {
       'Content-Type': 'application/json',
-      ...(await authHeaders()),
-      ...(fetchOptions.headers ?? {}),
+      ...(headers ?? {}),
     },
-    timeoutMs,
-    ...fetchOptions,
-  });
-  if (!resp.ok) {
-    let message = `Ошибка ${resp.status}`;
-    try {
-      const data = await resp.json();
-      message = data?.error?.message ?? (typeof data?.detail === 'string' ? data.detail : message);
-    } catch {
-      // ignore
+  }, async (resp, body) => {
+    if (!resp.ok) {
+      let message = `Ошибка ${resp.status}`;
+      try {
+        const data = await body.json<{ error?: { message?: string }; detail?: unknown }>();
+        message = data?.error?.message ?? (typeof data?.detail === 'string' ? data.detail : message);
+      } catch {
+        // ignore
+      }
+      throw new Error(message);
     }
-    throw new Error(message);
-  }
-  return resp.json() as Promise<T>;
+    return body.json<T>();
+  });
 }
 
 export const api = {
@@ -613,17 +827,18 @@ export const api = {
   health: () => request<{ status: string; version: string }>('/health'),
 
   synthesizeSpeech: async (input: string, language: 'ru' | 'en'): Promise<Blob> => {
-    const resp = await fetchWithTimeout('/tts/speech', {
+    return fetchWithTimeout('/tts/speech', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...(await authHeaders()) },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ input, language }),
       timeoutMs: 30_000,
+    }, async (resp, body) => {
+      if (!resp.ok) {
+        const data = await body.json<{ error?: { message?: string } }>().catch(() => null);
+        throw new Error(data?.error?.message ?? `Ошибка озвучки ${resp.status}`);
+      }
+      return body.blob();
     });
-    if (!resp.ok) {
-      const data = await resp.json().catch(() => null);
-      throw new Error(data?.error?.message ?? `Ошибка озвучки ${resp.status}`);
-    }
-    return resp.blob();
   },
 
   getKeys: () => request<KeysStatus>('/settings/keys'),
@@ -692,6 +907,7 @@ export const api = {
     request<{ id: string; kind: string; title: string; chunks: number }>('/documents/text', {
       method: 'POST',
       body: JSON.stringify({ kind, title, text }),
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
     }).then(notifyCandidateSourcesChanged),
 
   uploadFile: async (kind: string, file: File, title?: string) => {
@@ -699,17 +915,23 @@ export const api = {
     form.append('file', file);
     form.append('kind', kind);
     if (title) form.append('title', title);
-    const resp = await fetch(`${API_URL}/documents/upload`, {
+    return fetchWithTimeout('/documents/upload', {
       method: 'POST',
-      headers: await authHeaders(),
       body: form,
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
+    }, async (resp, body) => {
+      if (!resp.ok) {
+        const data = await body.json<{ error?: { message?: string } }>().catch(() => null);
+        throw new Error(data?.error?.message ?? `Ошибка ${resp.status}`);
+      }
+      const result = await body.json<{
+        id: string;
+        kind: string;
+        title: string;
+        chunks: number;
+      }>();
+      return notifyCandidateSourcesChanged(result);
     });
-    if (!resp.ok) {
-      const data = await resp.json().catch(() => null);
-      throw new Error(data?.error?.message ?? `Ошибка ${resp.status}`);
-    }
-    const result = await resp.json() as { id: string; kind: string; title: string; chunks: number };
-    return notifyCandidateSourcesChanged(result);
   },
 
   deleteDocument: (id: string) =>
@@ -770,10 +992,10 @@ export const api = {
     }),
 
   /** Сохранить финальную строку транскрипта в сессию (для пост-разбора в Истории). */
-  addTranscript: (sessionId: string, speaker: 'me' | 'other', text: string) =>
+  addTranscript: (sessionId: string, speaker: 'me' | 'other', text: string, clientWriteId?: string) =>
     request<{ id: string }>(`/sessions/${sessionId}/transcript`, {
       method: 'POST',
-      body: JSON.stringify({ speaker, text, is_final: true }),
+      body: JSON.stringify({ speaker, text, is_final: true, client_write_id: clientWriteId }),
     }),
 
   saveSessionDiagnostics: (sessionId: string, diagnostics: DebugBundle) =>
@@ -878,11 +1100,23 @@ export const api = {
   // --- License (15-мин live-trial / тарифы / токен-бюджет) ---
   licenseStatus: () => request<LicenseStatusDto>('/license/status'),
 
-  activateLicense: (key: string) =>
-    request<LicenseStatusDto>('/license/activate', {
+  activateLicense: async (key: string) => {
+    const account = await accountApi.getState();
+    if (account.available) {
+      const imported = await accountApi.importLicense(key);
+      const status = await request<LicenseStatusDto>('/license/status');
+      const expectedPlan = imported.subscription?.plan === 'PRO' ? 'max' : 'basic';
+      if (status.status !== 'active' || status.plan !== expectedPlan
+        || !imported.user?.email || status.licensed_to?.trim().toLowerCase() !== imported.user.email.trim().toLowerCase()) {
+        throw new Error('ACCOUNT_LICENSE_SYNC_FAILED');
+      }
+      return status;
+    }
+    return request<LicenseStatusDto>('/license/activate', {
       method: 'POST',
       body: JSON.stringify({ key }),
-    }),
+    });
+  },
 
   // --- Answer feedback (👍/👎 → quality tuning material) ---
   recordFeedback: (f: {
@@ -950,37 +1184,143 @@ export const api = {
       onDone: (
         spoken: string,
         answerId?: string,
-        meta?: { model?: string; modelSource?: string; completed?: boolean },
+        meta?: { model?: string; modelSource?: string; completed?: boolean; deliveryContractVersion?: 1 },
       ) => void;
-      onError: (msg: string) => void;
+      onError: (msg: string, meta?: { reason?: string; deliveryRequired?: boolean }) => void;
     },
     opts: StreamInterviewOpts = {},
   ): () => void {
     const controller = new AbortController();
     let spoken = '';
-    let finished = false;
+    let negotiatedAlpha = false;
+    let legacyCodeDeliveryRequired = false;
+    let deliveryContract: InterviewDeliveryContract | null = null;
+    let settled = false;
+    let cancelled = false;
+    let overallTimedOut = false;
+    let overallTimer: ReturnType<typeof setTimeout> | null = null;
+    let responseBody: ReadableStream<Uint8Array> | null = null;
+    let responseBodyCancelStarted = false;
+    let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    let readerCancelStarted = false;
     // Сторож простоя: без него зависший поток (сервер завис / сеть «чёрная дыра»)
     // держал бы streamLock в useLiveCopilot навсегда true — суфлёр молча умирал
     // бы до конца сессии, без ошибки пользователю.
     const watchdog = createIdleWatchdog(controller);
     const { arm: armIdle, disarm: disarmIdle } = watchdog;
 
+    const releaseReader = (activeReader: ReadableStreamDefaultReader<Uint8Array>): void => {
+      if (reader !== activeReader) return;
+      try {
+        activeReader.releaseLock();
+        reader = null;
+      } catch {
+        // A pending read releases on its own continuation after cancel().
+      }
+    };
+
+    const cancelReader = (): void => {
+      const activeReader = reader;
+      if (!activeReader || readerCancelStarted) return;
+      readerCancelStarted = true;
+      let cancellation: Promise<void>;
+      try {
+        cancellation = activeReader.cancel();
+      } catch {
+        releaseReader(activeReader);
+        return;
+      }
+      releaseReader(activeReader);
+      void cancellation
+        .catch(() => undefined)
+        .then(() => releaseReader(activeReader));
+    };
+
+    const cancelResponseBody = (body: ReadableStream<Uint8Array> | null): void => {
+      if (!body || responseBodyCancelStarted) return;
+      responseBodyCancelStarted = true;
+      try {
+        void body.cancel().catch(() => undefined);
+      } catch {
+        // The transport may already have closed or locked the response body.
+      }
+    };
+
+    const cleanup = (): void => {
+      disarmIdle();
+      if (overallTimer) {
+        clearTimeout(overallTimer);
+        overallTimer = null;
+      }
+      controller.signal.removeEventListener('abort', handleAbort);
+      if (reader) cancelReader();
+      else cancelResponseBody(responseBody);
+    };
+
     const finish = (
       text: string,
       answerId?: string,
-      meta?: { model?: string; modelSource?: string; completed?: boolean },
-    ) => {
-      if (finished) return;
-      finished = true;
-      disarmIdle();
-      handlers.onDone(text, answerId, { completed: false, ...meta });
+      meta?: { model?: string; modelSource?: string; completed?: boolean; deliveryContractVersion?: 1 },
+      beforeDone?: () => void,
+    ): boolean => {
+      if (settled || cancelled) return false;
+      settled = true;
+      cleanup();
+      beforeDone?.();
+      handlers.onDone(text, answerId, {
+        completed: false,
+        ...(negotiatedAlpha ? { deliveryContractVersion: 1 as const } : {}),
+        ...meta,
+      });
+      return true;
     };
+
+    const fail = (message: string, meta?: { reason?: string; deliveryRequired?: boolean }): boolean => {
+      if (settled || cancelled) return false;
+      settled = true;
+      cleanup();
+      if (negotiatedAlpha || (legacyCodeDeliveryRequired && meta?.reason !== 'incomplete_response')) {
+        handlers.onError(message, { ...meta, deliveryRequired: true });
+      } else if (meta) handlers.onError(message, meta);
+      else handlers.onError(message);
+      return true;
+    };
+
+    const finishFailure = (message: string, meta?: { reason?: string }): void => {
+      const allowPartial = negotiatedAlpha
+        ? deliveryContract?.required === 'text' && deliveryContract.allow_partial
+        : !legacyCodeDeliveryRequired;
+      if (spoken && allowPartial && meta?.reason !== 'incomplete_response') finish(spoken);
+      else fail(message, meta);
+    };
+
+    function handleAbort(): void {
+      if (cancelled || settled) {
+        cleanup();
+        return;
+      }
+      if (watchdog.state.timedOut || overallTimedOut) {
+        finishFailure('Ответ не пришёл вовремя — соединение зависло. Повторите вопрос.');
+      }
+    }
+
+    controller.signal.addEventListener('abort', handleAbort);
+    overallTimer = setTimeout(() => {
+      overallTimedOut = true;
+      controller.abort();
+    }, INTERVIEW_STREAM_OVERALL_TIMEOUT_MS);
 
     void (async () => {
       try {
         armIdle();
+        const channel = await window.electronAPI?.getBuildChannel?.().catch(() => 'stable');
+        if (cancelled || settled || controller.signal.aborted) return;
+        negotiatedAlpha = channel === 'alpha';
+        // This predicate is legacy compatibility only; negotiated ownership is backend-defined.
+        legacyCodeDeliveryRequired = !negotiatedAlpha && requiresInterviewCodeDelivery(question);
         const fastAnswer = opts.fastAnswer ?? getFastAnswer();
         const fastPayload = {
+          ...(negotiatedAlpha ? { delivery_contract_version: 1 } : {}),
           question,
           raw_question: opts.rawQuestion ?? question,
           candidate_context: opts.candidateContext?.trim() || null,
@@ -1015,48 +1355,106 @@ export const api = {
           weak_topics: opts.weakTopics?.length ? opts.weakTopics : null,
           fast_answer: false,
         };
+        const headers = { 'Content-Type': 'application/json', ...(await authHeaders()) };
+        if (cancelled || settled || controller.signal.aborted) return;
         const resp = await fetch(`${API_URL}/chat/interview/stream`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...(await authHeaders()) },
+          headers,
           body: JSON.stringify(fastAnswer ? fastPayload : enrichedPayload),
           signal: controller.signal,
         });
-        if (!resp.ok || !resp.body) {
+        responseBody = resp.body;
+        if (cancelled || settled || controller.signal.aborted) {
+          cancelResponseBody(responseBody);
+          return;
+        }
+        if (!resp.body) {
+          finishFailure(`Ошибка ${resp.status}`);
+          return;
+        }
+        const activeReader = resp.body.getReader();
+        reader = activeReader;
+        if (cancelled || settled || controller.signal.aborted) {
+          cancelReader();
+          return;
+        }
+        const decoder = new TextDecoder();
+        if (!resp.ok) {
+          let rawError = '';
+          for (;;) {
+            const { done, value } = await activeReader.read();
+            if (settled || cancelled) return;
+            if (value) {
+              armIdle();
+              rawError += decoder.decode(value, { stream: true });
+            }
+            if (done) break;
+          }
+          rawError += decoder.decode();
           let message = `Ошибка ${resp.status}`;
           try {
-            const data = await resp.json();
+            const data = JSON.parse(rawError);
             message = data?.error?.message ?? (typeof data?.detail === 'string' ? data.detail : message);
           } catch {
             // ignore
           }
-          if (spoken) finish(spoken);
-          else handlers.onError(message);
+          finishFailure(message);
           return;
         }
-        const reader = resp.body.getReader();
-        const decoder = new TextDecoder();
         let buffer = '';
 
         const processLine = (line: string): boolean => {
+          if (settled || cancelled) return true;
           if (!line.startsWith('data: ')) return false;
           try {
             const evt = parseInterviewStreamEvent(line.slice(6));
+            if (negotiatedAlpha) {
+              if (!evt || evt.type === 'invalid_delivery_contract') {
+                fail('Некорректный контракт доставки ответа. Повторите вопрос.', { reason: 'invalid_delivery_contract' });
+                return true;
+              }
+              if (evt.type === 'delivery_contract') {
+                if (deliveryContract) {
+                  fail('Контракт доставки ответа изменился. Повторите вопрос.', { reason: 'invalid_delivery_contract' });
+                  return true;
+                }
+                deliveryContract = evt;
+                return false;
+              }
+              if (!deliveryContract) {
+                fail(evt.type === 'error' ? evt.message : 'Отсутствует контракт доставки ответа. Повторите вопрос.', {
+                  reason: evt.type === 'error' ? evt.reason : 'missing_delivery_contract',
+                });
+                return true;
+              }
+            }
             if (!evt) return false;
             if (evt.type === 'chunk' && evt.text) {
               spoken += evt.text;
               opts.onFirstChunk?.();
+              if (settled || cancelled) return true;
               handlers.onChunk(evt.text);
             } else if (evt.type === 'done') {
-              if (evt.correction) opts.onMeta?.(evt.correction);
-              finish(evt.spoken ?? spoken, evt.id, {
+              let terminalSpoken = evt.spoken;
+              if (negotiatedAlpha) {
+                // A negotiated completion must carry the backend's completed answer.
+                // Missing/malformed fields cannot promote the streamed draft.
+                if (typeof terminalSpoken !== 'string' || !terminalSpoken.trim()) {
+                  fail('Модель не вернула полный ответ. Повторите вопрос.', { reason: 'invalid_terminal_response' });
+                  return true;
+                }
+              } else {
+                terminalSpoken ??= spoken;
+              }
+              const correction = evt.correction;
+              finish(terminalSpoken, evt.id, {
                 completed: true,
                 model: evt.model,
                 modelSource: evt.modelSource,
-              });
+              }, correction ? () => opts.onMeta?.(correction) : undefined);
               return true;
             } else if (evt.type === 'error') {
-              if (spoken) finish(spoken);
-              else handlers.onError(evt.message ?? 'Ошибка');
+              finishFailure(evt.message ?? 'Ошибка', evt.reason ? { reason: evt.reason } : undefined);
               return true;
             }
           } catch {
@@ -1066,9 +1464,10 @@ export const api = {
         };
 
         for (;;) {
-          const { done, value } = await reader.read();
-          armIdle(); // пришли данные (или закрытие) — перевзводим сторож
+          const { done, value } = await activeReader.read();
+          if (settled || cancelled) return;
           if (value) {
+            armIdle(); // пришли данные — перевзводим сторож
             buffer += decoder.decode(value, { stream: true });
             const lines = buffer.split('\n');
             buffer = lines.pop() ?? '';
@@ -1079,27 +1478,35 @@ export const api = {
           if (done) break;
         }
 
+        if (settled || cancelled) return;
         buffer += decoder.decode();
         for (const line of buffer.split('\n')) {
           if (processLine(line)) return;
         }
-        if (spoken) finish(spoken);
-        else handlers.onError('Пустой ответ от модели');
+        const eofMessage = spoken ? 'Ответ модели прервался. Повторите вопрос.' : 'Пустой ответ от модели';
+        if (negotiatedAlpha) fail(eofMessage, { reason: 'premature_eof' });
+        else finishFailure(eofMessage);
       } catch (err) {
-        disarmIdle();
-        if (spoken) finish(spoken);
-        else if (watchdog.state.timedOut) {
-          // Idle-abort, а не пользовательская отмена: обязаны сообщить об ошибке,
-          // иначе streamLock в useLiveCopilot останется навсегда взведён.
-          handlers.onError('Ответ не пришёл вовремя — соединение зависло. Повторите вопрос.');
-        } else if ((err as Error).name !== 'AbortError') {
-          handlers.onError(err instanceof Error ? err.message : 'Ошибка запроса');
+        if (cancelled || settled) return;
+        if (watchdog.state.timedOut || overallTimedOut) {
+          finishFailure('Ответ не пришёл вовремя — соединение зависло. Повторите вопрос.');
+        } else if ((err as Error).name !== 'AbortError' || negotiatedAlpha || legacyCodeDeliveryRequired) {
+          finishFailure(err instanceof Error ? err.message : 'Ошибка запроса');
+        } else if (spoken) {
+          finishFailure('Ответ модели прервался. Повторите вопрос.');
         }
       } finally {
-        disarmIdle();
+        cleanup();
+        const activeReader = reader;
+        if (activeReader) releaseReader(activeReader);
       }
     })();
-    return () => controller.abort();
+    return () => {
+      if (cancelled || settled) return;
+      cancelled = true;
+      controller.abort();
+      cleanup();
+    };
   },
 
   /** Стриминговый чат через SSE. Возвращает функцию отмены. */
@@ -1112,62 +1519,18 @@ export const api = {
     },
     opts: { mode?: ChatMode; provider?: string; model?: string; context?: string } = {},
   ): () => void {
-    const controller = new AbortController();
-    const watchdog = createIdleWatchdog(controller);
-    void (async () => {
-      try {
-        watchdog.arm();
-        const resp = await fetch(`${API_URL}/chat`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...(await authHeaders()) },
-          body: JSON.stringify({
-            message,
-            mode: opts.mode ?? 'general',
-            context: opts.context,
-            provider: opts.provider,
-            modelOverride: opts.model,
-            answer_language: answerLanguageParam(),
-          }),
-          signal: controller.signal,
-        });
-        if (!resp.ok || !resp.body) {
-          handlers.onError(`Ошибка ${resp.status}`);
-          return;
-        }
-        const reader = resp.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
-        for (;;) {
-          const { done, value } = await reader.read();
-          watchdog.arm();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split('\n');
-          buffer = lines.pop() ?? '';
-          for (const line of lines) {
-            if (!line.startsWith('data: ')) continue;
-            try {
-              const evt = JSON.parse(line.slice(6));
-              if (evt.type === 'chunk') handlers.onChunk(evt.text);
-              else if (evt.type === 'done') handlers.onDone();
-              else if (evt.type === 'error') handlers.onError(evt.message);
-            } catch {
-              // ignore
-            }
-          }
-        }
-        handlers.onDone();
-      } catch (err) {
-        if (watchdog.state.timedOut) {
-          handlers.onError('Ответ не пришёл вовремя — соединение зависло. Повторите.');
-        } else if ((err as Error).name !== 'AbortError') {
-          handlers.onError(err instanceof Error ? err.message : 'Ошибка запроса');
-        }
-      } finally {
-        watchdog.disarm();
-      }
-    })();
-    return () => controller.abort();
+    return sseChatStream('/chat', {
+      message,
+      mode: opts.mode ?? 'general',
+      context: opts.context,
+      provider: opts.provider,
+      modelOverride: opts.model,
+      answer_language: answerLanguageParam(),
+    }, {
+      ...handlers,
+      onDone: () => handlers.onDone(),
+      onError: (message) => handlers.onError(message),
+    });
   },
 
   /** Streaming interview review (SSE). Returns a cancel function. */
@@ -1198,6 +1561,8 @@ export const api = {
       context?: string;
       mode?: string;
       previousImages?: string[];
+      currentDetailImages?: string[];
+      browserTaskDocument?: BrowserTaskDocument;
       priorSolutionSummary?: string;
       structuredScreen?: boolean;
       taskState?: string;
@@ -1224,6 +1589,9 @@ export const api = {
       question,
       context: opts.context,
       previous_images: opts.previousImages,
+      current_detail_images: opts.currentDetailImages,
+      ...(structuredScreen && opts.browserTaskDocument
+        ? { browser_task_document: opts.browserTaskDocument } : {}),
       prior_solution_summary: opts.priorSolutionSummary,
       mode: opts.mode ?? 'general',
       answer_language: answerLanguageParam(),
@@ -1483,24 +1851,24 @@ export const api = {
     context: MockAnswerTranscriptionContext,
     options: { signal?: AbortSignal } = {},
   ) => {
-    const resp = await fetchWithTimeout('/stt/answer', {
+    return fetchWithTimeout('/stt/answer', {
       method: 'POST',
-      headers: await authHeaders(),
       body: createMockAnswerTranscriptionForm(wav, context),
       signal: options.signal,
       timeoutMs: LONG_REQUEST_TIMEOUT_MS,
-    });
-    if (!resp.ok) {
-      let message = `Ошибка ${resp.status}`;
-      try {
-        const data = await resp.json();
-        message = data?.error?.message ?? data?.detail ?? message;
-      } catch {
-        // ignore non-JSON errors
+    }, async (resp, body) => {
+      if (!resp.ok) {
+        let message = `Ошибка ${resp.status}`;
+        try {
+          const data = await body.json<{ error?: { message?: string }; detail?: string }>();
+          message = data?.error?.message ?? data?.detail ?? message;
+        } catch {
+          // ignore non-JSON errors
+        }
+        throw new Error(message);
       }
-      throw new Error(message);
-    }
-    return resp.json() as Promise<{ text: string; model: 'gpt-transcribe' }>;
+      return body.json<{ text: string; model: 'gpt-transcribe' }>();
+    });
   },
 
   // --- STT Benchmark (audio -> transcript only, no LLM) ---

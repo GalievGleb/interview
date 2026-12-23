@@ -4,7 +4,13 @@ All HTTP tests share one in-memory engine via a `get_db` dependency override so
 the real dev database is never touched. Tables are recreated before every test.
 """
 
+import base64
+import json
+import time
+
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -58,3 +64,35 @@ def db_session():
         yield db
     finally:
         db.close()
+
+
+@pytest.fixture
+def signed_account(monkeypatch, _fresh_db, db_session):
+    """Opt-in account entitlement for HTTP acceptance tests, never a production key.
+
+    Keep unlicensed/auth-negative tests unchanged. Exercise real signature and
+    entitlement validation against the isolated test database.
+    """
+    from app.services import license
+
+    private_key = Ed25519PrivateKey.generate()
+    public_key = private_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+    monkeypatch.setattr(license, "PUBLIC_KEY_HEX", public_key.hex())
+    now = int(time.time())
+    payload = json.dumps(
+        {
+            "email": "acceptance@example.test",
+            "plan": "max",
+            "issued_at": now,
+            "expires_at": now + 3600,
+            "account_id": "isolated-acceptance-account",
+            "source": "account",
+        }
+    ).encode()
+
+    def encode(value: bytes) -> str:
+        return base64.urlsafe_b64encode(value).decode().rstrip("=")
+
+    key = f"SKILLCUE-{encode(payload)}.{encode(private_key.sign(payload))}"
+    db_session.add(models.AppMeta(key="managed_license_key", value=key))
+    db_session.commit()

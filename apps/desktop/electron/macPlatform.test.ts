@@ -56,6 +56,15 @@ describe('macOS desktop distribution', () => {
     expect(Number(packageJson.build.electronVersion.split('.')[0])).toBeGreaterThanOrEqual(39);
     expect(Number(packageJson.build.mac.minimumSystemVersion.split('.')[0])).toBeGreaterThanOrEqual(13);
     expect(packageJson.build.mac.extendInfo.NSAudioCaptureUsageDescription).toContain('system audio');
+    expect(packageJson.build.mac.extendInfo.NSMicrophoneUsageDescription).toContain('microphone');
+
+    const entitlements = fs.readFileSync(
+      path.join(desktopRoot, 'build', 'entitlements.mac.plist'),
+      'utf8',
+    );
+    expect(entitlements).toContain('com.apple.security.device.audio-input');
+    expect(entitlements).toContain('com.apple.security.cs.allow-jit');
+    expect(entitlements).toContain('com.apple.security.cs.disable-library-validation');
   });
 
   it('embeds the configured account endpoint in macOS Stable releases', () => {
@@ -81,8 +90,9 @@ describe('macOS desktop distribution', () => {
   it('offers both macOS architectures on the Russian and English landing pages', () => {
     for (const relative of ['landing/index.html', 'landing/en/index.html']) {
       const source = fs.readFileSync(path.join(repoRoot, relative), 'utf8');
-      expect(source).toContain('/releases/latest/download/SkillCue-macOS-arm64.dmg');
-      expect(source).toContain('/releases/latest/download/SkillCue-macOS-x64.dmg');
+      // A Mac-only prerelease must not depend on the Windows/Intel latest tag.
+      expect(source).toContain('/releases/download/v0.1.16/SkillCue-macOS-arm64.dmg');
+      expect(source).toContain('/releases/download/v0.1.15/SkillCue-macOS-x64.dmg');
     }
   });
 });

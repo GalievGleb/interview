@@ -18,7 +18,9 @@ import json
 import logging
 import time
 import weakref
+from uuid import uuid4
 
+from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session
 
 from app.db.models import ApiUsage, AppMeta
@@ -33,6 +35,7 @@ from app.services.preferences import load_preferences
 logger = logging.getLogger("candidate_profile")
 
 META_KEY = "candidate_profile_pack"
+CONTENT_DELETION_REVISION_KEY = "content_deletion_revision"
 
 # Generation inputs are generous (one-off call); the cached pack itself is
 # capped so a runaway model can't bloat every live prompt.
@@ -118,15 +121,19 @@ def save_user_pack(db: Session, content: str) -> dict:
             "content": content.strip()[:PACK_MAX_CHARS],
             "model": "user",
             "user_edited": True,
+            # Distinguish repeated saves of identical text within the same second.
+            "edit_id": uuid4().hex,
             "generated_at": int(time.time()),
         },
         ensure_ascii=False,
     )
-    row = db.get(AppMeta, META_KEY)
-    if row is None:
-        db.add(AppMeta(key=META_KEY, value=payload))
-    else:
-        row.value = payload
+    # A concurrent generation may create the previously absent row while this
+    # thread waits for SQLite's writer lock. Upsert preserves the manual save.
+    db.execute(
+        insert(AppMeta)
+        .values(key=META_KEY, value=payload)
+        .on_conflict_do_update(index_elements=[AppMeta.key], set_={"value": payload})
+    )
     db.commit()
     return pack_status(db)
 
@@ -169,7 +176,12 @@ async def _refresh_profile_pack_locked(db: Session, *, force: bool) -> dict:
     # закоммитил актуальный пак, свежий SELECT это увидит и мы пропустим лишний
     # LLM-вызов. expire_all сбрасывает возможный снапшот сессии.
     db.expire_all()
+    deletion_revision_row = db.get(AppMeta, CONTENT_DELETION_REVISION_KEY)
+    deletion_revision = deletion_revision_row.value if deletion_revision_row is not None else None
     resume, legend, vacancy = _source_texts(db)
+    initial_row = db.get(AppMeta, META_KEY)
+    # Keep the persisted bytes, not a reserialized version of the decoded JSON.
+    cache_snapshot = initial_row.value if initial_row is not None else None
     cached = _load_cached(db)
     # Ручные правки пользователя — источник истины: фоновая регенерация их не
     # трогает, сбросить можно только явным «Пересобрать из документов» (force).
@@ -191,6 +203,7 @@ async def _refresh_profile_pack_locked(db: Session, *, force: bool) -> dict:
         return pack_status(db)
 
     quota.check_token_quota(db)
+    usage_user_id = quota.capture_usage_account_id(db)
 
     prefs = load_preferences()
     available = {m.id for m in prefs.models_cache}
@@ -215,30 +228,54 @@ async def _refresh_profile_pack_locked(db: Session, *, force: bool) -> dict:
     if not content:
         raise ValueError("Model returned an empty profile pack")
 
-    payload = json.dumps(
-        {
-            "hash": current_hash,
-            "content": content,
-            "model": model,
-            "generated_at": int(time.time()),
-        },
-        ensure_ascii=False,
-    )
-    row = db.get(AppMeta, META_KEY)
-    if row is None:
-        db.add(AppMeta(key=META_KEY, value=payload))
-    else:
-        row.value = payload
-
     usage = provider_adapter.pop_last_usage() or {}
+    # End the pre-provider read transaction before starting the final write.
+    # This also avoids upgrading an old WAL read snapshot after another writer.
+    db.commit()
     db.add(
         ApiUsage(
+            user_id=usage_user_id,
             provider=provider,
             kind="chat",
             tokens_in=int(usage.get("prompt_tokens") or 0) or len(prompt) // 4,
             tokens_out=int(usage.get("completion_tokens") or 0) or len(content) // 4,
         )
     )
+    # The usage INSERT acquires SQLite's writer lock. Keep that lock through
+    # fresh validation and publication: threadpool manual saves and document
+    # writes cannot slip between the check and the cache write. No await or
+    # provider calls belong in this short transaction. Charge even discarded output.
+    db.flush()
+    db.expire_all()
+    row = db.get(AppMeta, META_KEY)
+    latest_cache = row.value if row is not None else None
+    latest_deletion_revision_row = db.get(AppMeta, CONTENT_DELETION_REVISION_KEY)
+    latest_deletion_revision = (
+        latest_deletion_revision_row.value if latest_deletion_revision_row is not None else None
+    )
+    latest_hash = _source_hash(*_source_texts(db))
+    if (
+        latest_cache == cache_snapshot
+        and latest_hash == current_hash
+        and latest_deletion_revision == deletion_revision
+    ):
+        payload = json.dumps(
+            {
+                "hash": current_hash,
+                "content": content,
+                "model": model,
+                "generated_at": int(time.time()),
+            },
+            ensure_ascii=False,
+        )
+        if row is None:
+            db.add(AppMeta(key=META_KEY, value=payload))
+        else:
+            row.value = payload
+    else:
+        logger.info(
+            "Discarding generated profile pack: cache, sources, or deletion revision changed"
+        )
     db.commit()
     return pack_status(db)
 

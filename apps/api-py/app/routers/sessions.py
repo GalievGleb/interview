@@ -3,9 +3,11 @@ import math
 import re
 from datetime import UTC, datetime
 from typing import Any
+from uuid import NAMESPACE_URL, uuid5
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.errors import AppError
@@ -914,24 +916,50 @@ class TranscriptPayload(BaseModel):
     speaker: str = "other"
     text: str
     is_final: bool = True
+    client_write_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 @router.post("/{session_id}/transcript")
 def add_transcript(
     session_id: str, payload: TranscriptPayload, db: Session = Depends(get_db)
 ) -> dict:
-    s = db.query(InterviewSession).filter(InterviewSession.id == session_id).first()
-    if not s:
-        raise AppError("Session not found", 404, "not_found")
-    t = Transcript(
-        session_id=session_id,
-        speaker=payload.speaker,
-        text=payload.text,
-        is_final=payload.is_final,
+    # Existing PK provides durable uniqueness without a schema migration.
+    write_id = (
+        str(uuid5(NAMESPACE_URL, f"skillcue:transcript:{session_id}:{payload.client_write_id}"))
+        if payload.client_write_id else None
     )
-    db.add(t)
-    db.commit()
-    return {"id": t.id}
+
+    def replay(row: Transcript) -> dict:
+        if (row.session_id, row.speaker, row.text, row.is_final) != (
+            session_id, payload.speaker, payload.text, payload.is_final
+        ):
+            raise AppError("Transcript write ID reused with different content", 409, "write_conflict")
+        return {"id": row.id}
+
+    with session_mutation_lock(session_id):
+        if not db.get(InterviewSession, session_id):
+            raise AppError("Session not found", 404, "not_found")
+        existing = db.get(Transcript, write_id) if write_id else None
+        if existing:
+            return replay(existing)
+        row = Transcript(
+            session_id=session_id,
+            speaker=payload.speaker,
+            text=payload.text,
+            is_final=payload.is_final,
+        )
+        if write_id:
+            row.id = write_id
+        db.add(row)
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            existing = db.get(Transcript, write_id) if write_id else None
+            if existing:
+                return replay(existing)
+            raise
+        return {"id": row.id}
 
 
 class AnalyzeSessionRequest(BaseModel):

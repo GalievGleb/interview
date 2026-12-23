@@ -17,6 +17,8 @@ from typing import Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.services.browser_task_document import BrowserTaskDocument, render_browser_task_document
+
 MAX_RETAINED_FRAMES = 3
 MAX_FRAME_FINDINGS = 16
 MAX_LEDGER_FINDINGS = 96
@@ -108,7 +110,12 @@ def _contains_binary_payload(value: Any) -> bool:
             )
         )
     if isinstance(value, Mapping):
-        return any(_contains_binary_payload(item) for item in value.values())
+        # The separate browser field has its own strict binary and size validator.
+        return any(
+            _contains_binary_payload(item)
+            for key, item in value.items()
+            if key != "browser_task_document"
+        )
     if isinstance(value, (list, tuple)):
         return any(_contains_binary_payload(item) for item in value)
     return False
@@ -419,6 +426,7 @@ class ScreenTaskState(_StrictJsonModel):
     task_kind: TaskKind
     response_kind: ScreenResponseKind
     correction_mode: CorrectionMode = CorrectionMode.ACCUMULATE
+    browser_task_document: BrowserTaskDocument | None = None
     requirements: ScreenTaskRequirements
     frames: tuple[ScreenFrame, ...] = Field(
         default_factory=tuple,
@@ -551,6 +559,7 @@ def render_screen_task_context(
     state: ScreenTaskState,
     *,
     include_all_findings: bool = False,
+    include_browser_document: bool = True,
 ) -> str:
     """Render a deterministic, text-only model context from the typed state."""
 
@@ -639,6 +648,11 @@ def render_screen_task_context(
                 f"  Evidence: {finding.evidence}",
             ]
         )
+    document = render_browser_task_document(
+        state.browser_task_document if include_browser_document else None
+    )
+    if document:
+        lines.extend(["", document])
     return "\n".join(lines)
 
 

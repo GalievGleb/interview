@@ -42,7 +42,13 @@ export default function LicenseCard({ autoActivateKey }: { autoActivateKey?: str
         setKey('');
         await refreshLicense();
       } catch (err) {
-        setError(err instanceof Error ? err.message : t('license.activateError'));
+        const code = err instanceof Error ? err.message : '';
+        const errorKey: I18nKey = code.includes('LICENSE_ACCOUNT_MISMATCH') ? 'license.accountMismatch'
+          : /ACCOUNT_AUTH_REQUIRED|ACCOUNT_SESSION_CHANGED/u.test(code) ? 'license.signInRequired'
+          : code.includes('INVALID_ISSUED_LICENSE') ? 'license.invalidKey'
+          : /LICENSE_SYNC_FAILED|LICENSE_PAID_ENTITLEMENT_REQUIRED/u.test(code) ? 'license.syncFailed'
+          : 'license.activateError';
+        setError(t(errorKey));
       } finally {
         setBusy(false);
       }

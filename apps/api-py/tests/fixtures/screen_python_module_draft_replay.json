@@ -1,0 +1,131 @@
+{
+  "source": "output/verification/alpha-observation-budget/coherent-answer-results.json: first failed long-pydantic repetition, final repair draft",
+  "observation": {
+    "allow_cte": false,
+    "allow_helper": true,
+    "allow_join": false,
+    "allow_json": false,
+    "checklist_new_only": false,
+    "checklist_scope": null,
+    "code_language": "python",
+    "constraints": [
+      "Not allowed to use external dependencies other than Pydantic and typing.",
+      "All validation must be performed by the model itself upon creation.",
+      "It is forbidden to implement a custom __init__ method.",
+      "It is forbidden to define exception classes.",
+      "Standard Pydantic v2 features must be used (Field, ConfigDict, StringConstraints, or field_validator).",
+      "The example must not suppress ValidationErrors."
+    ],
+    "correction_mode": "exact_new",
+    "expected_sql_statement_kind": null,
+    "findings": [
+      {
+        "claim": "The task requires a Pydantic v2 model with specific validation rules for data cleaning, type checking, and error handling.",
+        "evidence": "Написать Pydantic v2 модель DeliveryRequest. Вернуть полный код с импортами и примером создания объекта.",
+        "kind": "requirement",
+        "supersedes": null
+      },
+      {
+        "claim": "The request_id field must be a positive integer, explicitly forbidding True values.",
+        "evidence": "request_id: int — положительный идентификатор заявки. Ноль и отрицательные числа запрещены.",
+        "kind": "requirement",
+        "supersedes": null
+      },
+      {
+        "claim": "The customer_name field must strip whitespace, check length 2-80, and disallow empty/whitespace-only strings.",
+        "evidence": "customer_name: str — убрать пробелы по краям, затем проверить длину от 2 до 80 символов включительно. Пустая строка и строка из одних пробелов недопустимы.",
+        "kind": "requirement",
+        "supersedes": null
+      },
+      {
+        "claim": "The city field must strip whitespace and check length 2-100, preserving case.",
+        "evidence": "city: str — убрать пробелы по краям. Длина после обработки от 2 до 100 символов. Не менять регистр",
+        "kind": "requirement",
+        "supersedes": null
+      },
+      {
+        "claim": "The address field must strip whitespace, check length 5-200, and preserve internal spaces.",
+        "evidence": "address: str — убрать пробелы по краям, длина от 5 до 200 символов. Сохранять пробелы между словами и не сокращать адрес.",
+        "kind": "requirement",
+        "supersedes": null
+      },
+      {
+        "claim": "The package_count field must be an integer between 1 and 50 inclusive, forbidding False values.",
+        "evidence": "package_count: int — количество посылок от 1 до 50 включительно. Значения вне диапазона должны отклоняться штатной валидацией Pydantic.",
+        "kind": "requirement",
+        "supersedes": null
+      },
+      {
+        "claim": "The weight_kg field must be a float greater than 0 and less than or equal to 100.5.",
+        "evidence": "weight_kg: float — суммарный вес строго больше нуля и не больше 100.5. Не округлять вес внутри модели.",
+        "kind": "requirement",
+        "supersedes": null
+      },
+      {
+        "claim": "The service field must be a Literal of specific string values, case-sensitive.",
+        "evidence": "service: Literal['Standard', 'Express'] — допустимы только эти два значения, с указанным регистром. Не заменять их строчными вариантами.",
+        "kind": "requirement",
+        "supersedes": null
+      },
+      {
+        "claim": "The comment field is optional, defaults to None, strips whitespace if string, and checks max length 300.",
+        "evidence": "comment: str | None — необязательный комментарий, по умолчанию None. Если передана строка, убрать пробелы по краям и проверить длину не больше 300 символов. Пустая строка после обработки допустима.",
+        "kind": "requirement",
+        "supersedes": null
+      },
+      {
+        "claim": "The example must instantiate the model with specific values and show the results.",
+        "evidence": "В примере создания использовать request_id=7, customer_name=' Анна ', city=' Томск ', address=' Улица Ленина 10 ', package_count=2, weight_kg=4.5, service='Express'. Показать в примере, что customer_name стал 'Анна', city стал 'Томск', а comment отсутствует и равен None.",
+        "kind": "requirement",
+        "supersedes": null
+      }
+    ],
+    "objective": "Write a Pydantic v2 model named DeliveryRequest with specific fields, validation rules, and a usage example that demonstrates the model's behavior.",
+    "public_contract": [
+      "Class name: DeliveryRequest",
+      "Field names: request_id, customer_name, city, address, package_count, weight_kg, service, comment",
+      "Field types: int, str, str, str, int, float, Literal['Standard', 'Express'], str | None",
+      "Validation rules: positivity, ranges, stripping, lengths, and strictness as per task",
+      "Use Pydantic v2 features like Field, ConfigDict, StringConstraints, field_validator"
+    ],
+    "python_shape": "class",
+    "requested_item_count": null,
+    "requested_item_count_explicit": false,
+    "required_literals": [
+      "7",
+      "2",
+      "4.5",
+      "Standard",
+      "Express",
+      "Анна",
+      "Томск",
+      "Улица Ленина 10"
+    ],
+    "required_python_calls": [
+      "Field",
+      "ConfigDict",
+      "StringConstraints",
+      "field_validator"
+    ],
+    "required_python_signatures": [],
+    "required_sql_bound_ids": [],
+    "required_sql_clauses": [],
+    "required_sql_identifiers": [],
+    "response_kind": "code_solution",
+    "sources": [
+      {
+        "kind": "task_text",
+        "supersedes": null,
+        "text": "Написать Pydantic v2 модель DeliveryRequest. Вернуть полный код с импортами и примером создания объекта.\nПоля модели:\nrequest_id: int — положительный идентификатор заявки. Ноль и отрицательные числа запрещены.\ncustomer_name: str — убрать пробелы по краям, затем проверить длину от 2 до 80 символов включительно. Пустая строка и строка из одних пробелов недопустимы.\ncity: str — убрать пробелы по краям. Длина после обработки от 2 до 100 символов. Не менять регистр, потому что он важен для внешней системы.\naddress: str — убрать пробелы по краям, длина от 5 до 200 символов. Сохранять пробелы между словами и не сокращать адрес.\npackage_count: int — количество посылок от 1 до 50 включительно. Значения вне диапазона должны отклоняться штатной валидацией Pydantic.\nweight_kg: float — суммарный вес строго больше нуля и не больше 100.5. Не округлять вес внутри модели.\nservice: Literal['Standard', 'Express'] — допустимы только эти два значения, с указанным регистром. Не заменять их строчными вариантами.\ncomment: str | None — необязательный комментарий, по умолчанию None. Если передана строка, убрать пробелы по краям и проверить длину не больше 300 символов. Пустая строка после обработки допустима.\nДополнительные правила:\nЗапретить неизвестные поля: extra='forbid'. Ошибка при неизвестном поле должна быть ValidationError.\nДля package_count и request_id запретить приведение строк к числам, то есть использовать строгую проверку целых чисел. Для weight_kg стандартное приведение Pydantic разрешено.\nНе добавлять сетевых запросов, файловых операций, обращения к базе данных, внешних зависимостей кроме Pydantic и typing. Вся проверка должна выполняться самой моделью при создании.\nНе реализовывать собственный __init__ и не определять классы исключений. Использовать стандартные Field, ConfigDict, StringConstraints или field_validator Pydantic v2.\nВ примере создания использовать request_id=7, customer_name=' Анна ', city=' Томск ', address=' Улица Ленина 10 ', package_count=2, weight_kg=4.5, service='Express'.\nПоказать в примере, что customer_name стал 'Анна', city стал 'Томск', а comment отсутствует и равен None. Пример не должен подавлять ошибки валидации.\nПоследнее обязательное условие: значения request_id=True и package_count=False недопустимы, хотя bool является подклассом int в Python. Не потерять эту проверку."
+      },
+      {
+        "kind": "example",
+        "supersedes": null,
+        "text": "request_id=7, customer_name=' Анна ', city=' Томск ', address=' Улица Ленина 10 ', package_count=2, weight_kg=4.5, service='Express'"
+      }
+    ],
+    "task_kind": "code",
+    "visible_text": "Prepared Python task — ALL text visible in one 4K frame\nНаписать Pydantic v2 модель DeliveryRequest. Вернуть полный код с импортами и примером создания объекта.\nПоля модели:\nrequest_id: int — положительный идентификатор заявки. Ноль и отрицательные числа запрещены.\ncustomer_name: str — убрать пробелы по краям, затем проверить длину от 2 до 80 символов включительно. Пустая строка и строка из одних пробелов недопустимы.\ncity: str — убрать пробелы по краям. Длина после обработки от 2 до 100 символов. Не менять регистр, потому что он важен для внешней системы.\naddress: str — убрать пробелы по краям, длина от 5 до 200 символов. Сохранять пробелы между словами и не сокращать адрес.\npackage_count: int — количество посылок от 1 до 50 включительно. Значения вне диапазона должны отклоняться штатной валидацией Pydantic.\nweight_kg: float — суммарный вес строго больше нуля и не больше 100.5. Не округлять вес внутри модели.\nservice: Literal['Standard', 'Express'] — допустимы только эти два значения, с указанным регистром. Не заменять их строчными вариантами.\ncomment: str | None — необязательный комментарий, по умолчанию None. Если передана строка, убрать пробелы по краям и проверить длину не больше 300 символов. Пустая строка после обработки допустима.\nДополнительные правила:\nЗапретить неизвестные поля: extra='forbid'. Ошибка при неизвестном поле должна быть ValidationError.\nДля package_count и request_id запретить приведение строк к числам, то есть использовать строгую проверку целых чисел. Для weight_kg стандартное приведение Pydantic разрешено.\nНе добавлять сетевых запросов, файловых операций, обращения к базе данных, внешних зависимостей кроме Pydantic и typing. Вся проверка должна выполняться самой моделью при создании.\nНе реализовывать собственный __init__ и не определять классы исключений. Использовать стандартные Field, ConfigDict, StringConstraints или field_validator Pydantic v2.\nВ примере создания использовать request_id=7, customer_name=' Анна ', city=' Томск ', address=' Улица Ленина 10 ', package_count=2, weight_kg=4.5, service='Express'.\nПоказать в примере, что customer_name стал 'Анна', city стал 'Томск', а comment отсутствует и равен None. Пример не должен подавлять ошибки валидации.\nПоследнее обязательное условие: значения request_id=True и package_count=False недопустимы, хотя bool является подклассом int в Python. Не потерять эту проверку."
+  },
+  "last_candidate": "Создать модель Pydantic v2 со строгими целочисленными полями без приведения строк и bool, обрезкой пробелов через StringConstraints, диапазонными ограничениями через Field и явным валидатором отклонения bool, затем показать пример создания объекта.\n\n```python\nfrom typing import Literal, Annotated  # Импорт Literal и Annotated\nfrom pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator  # Импорт компонентов Pydantic v2\n\nclass DeliveryRequest(BaseModel):  # Объявление модели DeliveryRequest\n    model_config = ConfigDict(extra='forbid')  # Запрет неизвестных полей\n\n    request_id: Annotated[int, Field(strict=True, gt=0)]  # Положительный строгий int\n    customer_name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=80)]  # Строка с обрезкой и длиной 2-80\n    city: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=100)]  # Строка с обрезкой и длиной 2-100\n    address: Annotated[str, StringConstraints(strip_whitespace=True, min_length=5, max_length=200)]  # Строка с обрезкой и длиной 5-200\n    package_count: Annotated[int, Field(strict=True, ge=1, le=50)]  # Строгий int от 1 до 50\n    weight_kg: Annotated[float, Field(gt=0, le=100.5)]  # float > 0 и ≤ 100.5\n    service: Literal['Standard', 'Express']  # Только два допустимых значения сервиса\n    comment: Annotated[str, StringConstraints(strip_whitespace=True, max_length=300)] | None = None  # Необязательный комментарий\n\n    @field_validator('request_id', 'package_count', mode='before')  # Валидатор до стандартной обработки\n    @classmethod  # Классовый метод\n    def _reject_bool(cls, v):  # Отклонение bool для целочисленных полей\n        if isinstance(v, bool):  # Проверка на bool\n            raise ValueError('bool недопустим')  # Ошибка валидации\n        return v  # Возврат значения\n\nreq = DeliveryRequest(  # Создание объекта с заданными значениями\n    request_id=7,  # Идентификатор заявки\n    customer_name=' Анна ',  # Имя с пробелами по краям\n    city=' Томск ',  # Город с пробелами по краям\n    address=' Улица Ленина 10 ',  # Адрес с пробелами по краям\n    package_count=2,  # Количество посылок\n    weight_kg=4.5,  # Вес в кг\n    service='Express',  # Сервис доставки\n)  # Конец создания объекта\n\nprint(req.customer_name)  # Вывод: Анна\nprint(req.city)  # Вывод: Томск\nprint(req.comment)  # Вывод: None\n```"
+}

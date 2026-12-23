@@ -140,6 +140,7 @@ export default function HhHrProfilePage() {
   const [suggestingDraftKey, setSuggestingDraftKey] = useState('');
   const [forgettingFactId, setForgettingFactId] = useState('');
   const [error, setError] = useState('');
+  const [loadError, setLoadError] = useState('');
   const [notice, setNotice] = useState('');
   const [undoSkippedVacancyKey, setUndoSkippedVacancyKey] = useState('');
   const [loading, setLoading] = useState(true);
@@ -152,24 +153,29 @@ export default function HhHrProfilePage() {
   useEffect(() => {
     if (!assistant) return;
     let active = true;
+    let initialSnapshotCurrent = true;
     setLoading(true);
-    void assistant.getState()
-      .then((next) => {
-        if (!active) return;
-        setState(next);
-        setError('');
-      })
-      .catch((loadError) => {
-        if (active) setError(cleanRemoteError(loadError, 'Не удалось загрузить вопросы работодателей.'));
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
     const unsubscribe = assistant.onState((next) => {
       if (!active) return;
+      initialSnapshotCurrent = false;
       setState(next);
+      setLoadError('');
       setLoading(false);
     });
+    void assistant.getState()
+      .then((next) => {
+        if (!active || !initialSnapshotCurrent) return;
+        setState(next);
+        setLoadError('');
+      })
+      .catch((loadError) => {
+        if (active && initialSnapshotCurrent) {
+          setLoadError(cleanRemoteError(loadError, 'Не удалось загрузить вопросы работодателей.'));
+        }
+      })
+      .finally(() => {
+        if (active && initialSnapshotCurrent) setLoading(false);
+      });
     return () => { active = false; unsubscribe(); };
   }, [assistant, reloadKey]);
 
@@ -526,7 +532,7 @@ export default function HhHrProfilePage() {
   }
 
   if (!state) {
-    return <div className="space-y-4"><button type="button" className="btn-ghost btn-sm" onClick={() => navigate('/applications')}><ArrowLeft size={14} />К откликам</button><section className="panel-card p-8 text-center"><AlertTriangle className="mx-auto text-red-300" size={28} /><h1 className="mt-4 text-lg font-semibold text-ink">Не удалось загрузить вопросы</h1><p className="mt-2 text-sm text-ink-muted">{error || 'Фоновый сервис временно не ответил.'}</p><button type="button" className="btn-secondary mt-5" onClick={() => setReloadKey((current) => current + 1)}>Повторить</button></section></div>;
+    return <div className="space-y-4"><button type="button" className="btn-ghost btn-sm" onClick={() => navigate('/applications')}><ArrowLeft size={14} />К откликам</button><section className="panel-card p-8 text-center"><AlertTriangle className="mx-auto text-red-300" size={28} /><h1 className="mt-4 text-lg font-semibold text-ink">Не удалось загрузить вопросы</h1><p className="mt-2 text-sm text-ink-muted">{loadError || 'Фоновый сервис временно не ответил.'}</p><button type="button" className="btn-secondary mt-5" onClick={() => setReloadKey((current) => current + 1)}>Повторить</button></section></div>;
   }
 
   return (
@@ -572,6 +578,7 @@ export default function HhHrProfilePage() {
       </header>
 
       {error && <div className="flex items-start gap-2 rounded-xl border border-red-500/25 bg-red-500/[0.05] px-4 py-3 text-sm text-red-300" role="alert"><AlertTriangle className="mt-0.5 shrink-0" size={16} /><span>{error}</span></div>}
+      {!error && loadError && <div className="flex items-start gap-2 rounded-xl border border-red-500/25 bg-red-500/[0.05] px-4 py-3 text-sm text-red-300" role="alert"><AlertTriangle className="mt-0.5 shrink-0" size={16} /><span>{loadError}</span></div>}
       {notice && <div className="flex items-center gap-2 rounded-xl border border-emerald-400/20 bg-emerald-400/[0.055] px-4 py-3 text-sm text-emerald-100" role="status"><Check className="shrink-0" size={16} /><span>{notice}</span>{undoSkippedVacancyKey && <button type="button" className="ml-auto inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-semibold text-emerald-100 hover:bg-emerald-400/10" onClick={() => void undoSkippedVacancy()}><Undo2 size={13} />Вернуть</button>}</div>}
 
       {pendingVacancies.length === 0 ? (

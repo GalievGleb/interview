@@ -33,7 +33,7 @@ DEFAULT_CONFIG = {
     "bot_token": "ВСТАВЬ_ТОКЕН_ОТ_BOTFATHER",
     "admin_chat_id": 0,
     "channel_url": "",
-    "download_url": "https://github.com/GalievGleb/SkillCue/releases/latest/download/SkillCue-Setup.exe",
+    "download_url": "https://skill-cue.ru/downloads/SkillCue-Setup.exe",
     # Платёжная ссылка (Т-Банк «перевод по ссылке» / ЮKassa / Lava). Если задана —
     # показывается первой, СБП — как запасной способ.
     "pay_url": "",
@@ -43,6 +43,9 @@ DEFAULT_CONFIG = {
     "sbp_name": "",
     # Приватный ключ подписи лицензий; пусто — apps/api-py/.license_signing_key из репо.
     "signing_key_path": "",
+    # Адрес гейтвея и секрет админа для управления промокодами (можно через env).
+    "gateway_url": "",
+    "gateway_admin_secret": "",
 }
 
 # Сообщение длиннее этого порога считаем вакансией, короче — вопросом.
@@ -116,6 +119,10 @@ ADMIN_HELP = (
     "• /reply <chat_id> <текст> — то же самое вручную\n"
     "• /key <basic|max> <дней|0> <email> [chat_id] — выпустить лицензионный ключ\n"
     "  (0 дней = бессрочный; с chat_id ключ сразу уйдёт покупателю)\n"
+    "• /promo — список всех промокодов и статистика оплат\n"
+    "• /promo new <КОД> [скидка%] [заметка] — создать промокод (по умолчанию 10%) и получить ссылки\n"
+    "• /promo stats <КОД> — подробная статистика и последние оплаты по коду\n"
+    "• /promo off <КОД> / /promo on <КОД> — выключить или включить промокод\n"
     "• /stats — статистика по лидам\n\n"
     "Все лиды пишутся в leads.jsonl рядом со скриптом."
 )
@@ -150,6 +157,7 @@ USER_COMMANDS = [
 ]
 
 ADMIN_COMMANDS = USER_COMMANDS + [
+    {"command": "promo", "description": "Промокоды и реф-ссылки: /promo new|list|stats|off|on"},
     {"command": "stats", "description": "Статистика по лидам"},
     {"command": "reply", "description": "Ответить лиду: /reply <chat_id> <текст>"},
     {"command": "key", "description": "Выпустить ключ: /key <basic|max> <дней|0> <email> [chat_id]"},
@@ -188,17 +196,174 @@ def load_json(path: Path, default):
         return default
 
 
-def api(token: str, method: str, timeout: int = 65, **params):
+def api(token: str, method: str, http_timeout: int = 65, **params):
     url = f"https://api.telegram.org/bot{token}/{method}"
     data = json.dumps(params).encode("utf-8")
     req = urllib.request.Request(
         url, data=data, headers={"Content-Type": "application/json"}
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with urllib.request.urlopen(req, timeout=http_timeout) as resp:
         payload = json.loads(resp.read().decode("utf-8"))
     if not payload.get("ok"):
         raise RuntimeError(f"Telegram API {method}: {payload}")
     return payload["result"]
+
+
+def gateway_admin_request(cfg: dict, method: str, path: str, body: dict | None = None) -> dict:
+    base_url = (
+        cfg.get("gateway_url")
+        or os.environ.get("SKILLCUE_GATEWAY_URL")
+        or "http://127.0.0.1:8787"
+    ).rstrip("/")
+    secret = (
+        cfg.get("gateway_admin_secret")
+        or os.environ.get("GATEWAY_ADMIN_SECRET")
+        or ""
+    ).strip()
+    if not secret:
+        raise RuntimeError("не задан GATEWAY_ADMIN_SECRET (проверь env сервиса leadbot)")
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {"x-admin-secret": secret}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(base_url + path, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as err:
+        raw = err.read().decode("utf-8", "replace")
+        try:
+            msg = json.loads(raw).get("error", {}).get("message") or raw
+        except ValueError:
+            msg = raw
+        raise RuntimeError(f"HTTP {err.code}: {msg}") from None
+    except (OSError, ValueError) as err:
+        raise RuntimeError(f"гейтвей недоступен: {err}") from None
+
+
+def format_promo_links(code: str, discount: int, note: str = "") -> str:
+    note_line = f"Заметка: {note}\n" if note else ""
+    return (
+        f"🎟 Промокод: {code} (−{discount}%)\n"
+        f"{note_line}\n"
+        f"🔗 Ссылка на главную (код подхватится сам):\n"
+        f"https://skill-cue.ru/?ref={code}\n\n"
+        f"💳 Прямая на оплату «Максимум»:\n"
+        f"https://skill-cue.ru/pay?plan=max&ref={code}\n\n"
+        f"💼 Прямая на оплату «Базовый»:\n"
+        f"https://skill-cue.ru/pay?plan=basic&ref={code}"
+    )
+
+
+def handle_admin_promo(cfg: dict, text: str) -> str:
+    parts = text.split()
+    sub = parts[1].lower() if len(parts) > 1 else "list"
+
+    if sub in ("list", "all"):
+        data = gateway_admin_request(cfg, "GET", "/gateway/admin/promos")
+        promos = data.get("promos", [])
+        if not promos:
+            return (
+                "Промокодов пока нет.\n\n"
+                "Создай первый командой:\n"
+                "/promo new IVAN 10 Канал Ивана"
+            )
+        lines = ["🎟 Промокоды и продажи:\n"]
+        total_paid = 0
+        total_rev = 0
+        for p in promos:
+            status = "🟢" if p.get("active") else "⛔️"
+            code = p["code"]
+            disc = p.get("discountPercent", 0)
+            visits = p.get("visits", 0)
+            checkouts = p.get("checkouts", 0)
+            paid = p.get("paidCount", 0)
+            rev = p.get("revenueRub", 0)
+            total_paid += paid
+            total_rev += rev
+            note = f" — {p['note']}" if p.get("note") else ""
+            lines.append(
+                f"{status} {code} (−{disc}%){note}\n"
+                f"   переходы: {visits} · перешли к оплате: {checkouts} · оплат: {paid} · {rev:,} ₽".replace(",", " ")
+            )
+        lines.append(f"\nИтого по ссылкам: {total_paid} оплат на {total_rev:,} ₽".replace(",", " "))
+        lines.append("\nДетали по коду: /promo stats <КОД>")
+        return "\n".join(lines)
+
+    if sub in ("new", "add", "create"):
+        if len(parts) < 3:
+            return (
+                "Формат: /promo new <КОД> [скидка%] [заметка]\n"
+                "Примеры:\n"
+                "• /promo new IVAN — создаст IVAN со скидкой 10%\n"
+                "• /promo new QA_CHANNEL 10 Канал про QA"
+            )
+        code = parts[2].strip().upper()
+        discount = 10
+        note_start = 3
+        if len(parts) > 3 and parts[3].rstrip("%").isdigit():
+            discount = int(parts[3].rstrip("%"))
+            note_start = 4
+        note = " ".join(parts[note_start:]).strip()
+        created = gateway_admin_request(
+            cfg,
+            "POST",
+            "/gateway/admin/promos",
+            {"code": code, "discountPercent": discount, "note": note},
+        )
+        return "✅ Промокод создан!\n\n" + format_promo_links(
+            created["code"], created["discountPercent"], created.get("note", "")
+        )
+
+    if sub == "stats":
+        if len(parts) < 3:
+            return "Формат: /promo stats <КОД>"
+        code = parts[2].strip().upper()
+        p = gateway_admin_request(cfg, "GET", f"/gateway/admin/promos/{code}")
+        status = "🟢 активен" if p.get("active") else "⛔️ выключен"
+        rev = f"{p.get('revenueRub', 0):,}".replace(",", " ")
+        lines = [
+            f"📊 Статистика {p['code']} (−{p.get('discountPercent', 0)}%, {status})",
+        ]
+        if p.get("note"):
+            lines.append(f"Заметка: {p['note']}")
+        lines += [
+            f"• Переходов по ссылке: {p.get('visits', 0)}",
+            f"• Нажали «Оплатить»: {p.get('checkouts', 0)}",
+            f"• Подтверждённых оплат: {p.get('paidCount', 0)}",
+            f"• Выручка: {rev} ₽",
+            "",
+            f"Ссылка: https://skill-cue.ru/?ref={p['code']}",
+        ]
+        payments = p.get("recentPayments") or []
+        if payments:
+            lines.append("\nПоследние оплаты:")
+            for item in payments[:10]:
+                dt = str(item.get("paidAt", ""))[:16].replace("T", " ")
+                amt = f"{item.get('amountRub', 0):,}".replace(",", " ")
+                lines.append(
+                    f"• {dt} · {item.get('plan')}/{item.get('period')} · {amt} ₽ · {item.get('email')}"
+                )
+        return "\n".join(lines)
+
+    if sub in ("off", "disable", "on", "enable"):
+        if len(parts) < 3:
+            return f"Формат: /promo {sub} <КОД>"
+        code = parts[2].strip().upper()
+        active = sub in ("on", "enable")
+        updated = gateway_admin_request(
+            cfg, "POST", f"/gateway/admin/promos/{code}/toggle", {"active": active}
+        )
+        state = "🟢 включён" if updated.get("active") else "⛔️ выключен"
+        return f"Готово: промокод {updated['code']} теперь {state}."
+
+    return (
+        "Команды промокодов:\n"
+        "• /promo — список всех промокодов и оплат\n"
+        "• /promo new <КОД> [скидка%] [заметка] — создать код (по умолч. 10%)\n"
+        "• /promo stats <КОД> — детали и последние оплаты\n"
+        "• /promo off <КОД> / /promo on <КОД> — выключить или включить"
+    )
 
 
 def download_button(cfg: dict) -> dict:
@@ -372,6 +537,14 @@ def handle_admin(cfg: dict, msg: dict):
             )
         return
 
+    if text.startswith("/promo"):
+        try:
+            reply = handle_admin_promo(cfg, text)
+        except RuntimeError as e:
+            reply = f"⚠️ Ошибка промокодов: {e}"
+        send(token, admin_id, reply)
+        return
+
     if text.startswith("/stats"):
         rows = []
         if LEADS_PATH.exists():
@@ -530,7 +703,7 @@ def setup_profile(cfg: dict):
         )
     for method, params in steps:
         try:
-            api(token, method, timeout=20, **params)
+            api(token, method, http_timeout=20, **params)
             print(f"OK   {method}")
         except (RuntimeError, urllib.error.URLError) as e:
             print(f"FAIL {method}: {e}")
@@ -560,7 +733,7 @@ def main():
         setup_profile(cfg)
         return
 
-    me = api(token, "getMe", timeout=15)
+    me = api(token, "getMe", http_timeout=15)
     print(f"Бот запущен: @{me['username']}, PID {os.getpid()} (Ctrl+C — остановить)", flush=True)
     if not cfg.get("admin_chat_id"):
         print("admin_chat_id пока не задан: напиши боту /start со своего аккаунта —")
@@ -572,8 +745,9 @@ def main():
             updates = api(
                 token,
                 "getUpdates",
+                http_timeout=60,
                 offset=state["offset"],
-                timeout=65,
+                timeout=45,
                 allowed_updates=["message"],
             )
         except Exception as e:  # сеть/API на Windows кидает разные типы (URLError, OSError, JSON...)

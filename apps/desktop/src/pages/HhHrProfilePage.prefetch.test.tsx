@@ -7,6 +7,91 @@ import HhHrProfilePage from './HhHrProfilePage';
 
 afterEach(() => { cleanup(); localStorage.clear(); });
 
+const deferred = <T,>() => {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+};
+
+const questionState = (prompt: string) => ({
+  screeningFacts: [], queue: [{ key: 'hh:1', id: '1', platform: 'hh',
+    title: 'QA', company: 'Example', status: 'needs_input',
+    pendingQuestions: [{ id: prompt, prompt, kind: 'text', required: true, options: [] }],
+  }],
+});
+
+it('keeps a live question when the initial snapshot arrives late', async () => {
+  const initial = deferred<ReturnType<typeof questionState>>();
+  let emit!: (state: ReturnType<typeof questionState>) => void;
+  Object.defineProperty(window, 'electronAPI', { configurable: true, value: { hhAssistant: {
+    getState: () => initial.promise,
+    onState: (listener: typeof emit) => { emit = listener; return () => {}; },
+    suggestScreeningAnswer: vi.fn(() => new Promise(() => {})),
+  } } });
+  render(<MemoryRouter><HhHrProfilePage /></MemoryRouter>);
+
+  await act(async () => emit(questionState('Новый вопрос?')));
+  expect(screen.getByRole('textbox', { name: 'Новый вопрос?' })).toBeTruthy();
+  await act(async () => initial.resolve(questionState('Устаревший вопрос?')));
+  expect(screen.getByRole('textbox', { name: 'Новый вопрос?' })).toBeTruthy();
+  expect(screen.queryByRole('textbox', { name: 'Устаревший вопрос?' })).toBeNull();
+});
+
+it('ignores an initial rejection after a live state and unsubscribes on unmount', async () => {
+  const initial = deferred<ReturnType<typeof questionState>>();
+  let emit!: (state: ReturnType<typeof questionState>) => void;
+  const unsubscribe = vi.fn();
+  Object.defineProperty(window, 'electronAPI', { configurable: true, value: { hhAssistant: {
+    getState: () => initial.promise,
+    onState: (listener: typeof emit) => { emit = listener; return unsubscribe; },
+    suggestScreeningAnswer: vi.fn(() => new Promise(() => {})),
+  } } });
+  const view = render(<MemoryRouter><HhHrProfilePage /></MemoryRouter>);
+
+  await act(async () => emit(questionState('Актуальный вопрос?')));
+  await act(async () => initial.reject(new Error('old bootstrap failed')));
+  expect(screen.getByRole('textbox', { name: 'Актуальный вопрос?' })).toBeTruthy();
+  expect(screen.queryByText('old bootstrap failed')).toBeNull();
+  view.unmount();
+  expect(unsubscribe).toHaveBeenCalledOnce();
+  await act(async () => emit(questionState('После размонтирования?')));
+});
+
+it('keeps a failed screening submission visible after an unrelated queue event', async () => {
+  let emit!: (state: ReturnType<typeof questionState>) => void;
+  const answerScreeningQuestions = vi.fn().mockRejectedValue(new Error('submit failed'));
+  Object.defineProperty(window, 'electronAPI', { configurable: true, value: { hhAssistant: {
+    getState: async () => questionState('Опыт?'),
+    onState: (listener: typeof emit) => { emit = listener; return () => {}; },
+    suggestScreeningAnswer: vi.fn(() => new Promise(() => {})),
+    answerScreeningQuestions,
+  } } });
+  render(<MemoryRouter><HhHrProfilePage /></MemoryRouter>);
+  const field = await screen.findByRole('textbox', { name: 'Опыт?' });
+  fireEvent.change(field, { target: { value: 'Три года' } });
+  fireEvent.click(screen.getByRole('button', { name: /Отправить ответы/ }));
+  expect(await screen.findByText('submit failed')).toBeTruthy();
+  await act(async () => emit(questionState('Опыт?')));
+  expect(screen.getByText('submit failed')).toBeTruthy();
+});
+
+it('clears an obsolete initialization failure and finishes loading on a live event', async () => {
+  let emit!: (state: ReturnType<typeof questionState>) => void;
+  const initial = deferred<ReturnType<typeof questionState>>();
+  Object.defineProperty(window, 'electronAPI', { configurable: true, value: { hhAssistant: {
+    getState: () => initial.promise,
+    onState: (listener: typeof emit) => { emit = listener; return () => {}; },
+    suggestScreeningAnswer: vi.fn(() => new Promise(() => {})),
+  } } });
+  render(<MemoryRouter><HhHrProfilePage /></MemoryRouter>);
+  await act(async () => initial.reject(new Error('initial failed')));
+  expect(await screen.findByText('initial failed')).toBeTruthy();
+  await act(async () => emit(questionState('Recovered question?')));
+  expect(screen.queryByText('initial failed')).toBeNull();
+  expect(screen.getByRole('textbox', { name: 'Recovered question?' })).toBeTruthy();
+});
+
 it('prefetches unseen questions with bounded concurrency and preserves edits', async () => {
   const resolves = new Map<string, (value: unknown) => void>();
   const state = { screeningFacts: [], queue: [{ key: 'hh:1', id: '1', platform: 'hh',

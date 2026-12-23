@@ -375,7 +375,7 @@ export default function HomePage() {
       navigate('/applications/hr-profile');
       return;
     }
-    if (!assistant) {
+    if (hhCommand.action === 'open-hh' || !assistant) {
       navigate('/applications');
       return;
     }
@@ -384,10 +384,11 @@ export default function HomePage() {
     try {
       const next = hhCommand.action === 'queue'
         ? await resumeHomeQueue(assistant, () => navigate('/applications?view=active'))
-        : hhCommand.action === 'open-hh'
-        ? await assistant.openBrowser('hh')
         : await assistant.runNow();
       setAssistantState(next);
+      if (next?.phase === 'error' && next.message) {
+        setHomeActionError(next.message);
+      }
     } catch (error) {
       setHomeActionError(error instanceof Error ? error.message : 'Не удалось продолжить отклики. Попробуйте ещё раз.');
     } finally {

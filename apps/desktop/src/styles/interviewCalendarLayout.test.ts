@@ -33,7 +33,7 @@ describe('interview calendar event layout', () => {
   it('opens the useful week and preparation brief from the home next action', () => {
     expect(calendarSource).toContain('const initialWeekSelected = useRef(false)');
     expect(calendarSource).toContain('if (!visibleCurrentWeek)');
-    expect(calendarSource).toContain('setWeekStart(startOfWeek(new Date(nearest.startAt)))');
+    // Event-week selection is exercised with the rendered grid in InterviewCalendarPage.timezone.test.tsx.
     expect(calendarSource).toContain("searchParams.get('brief')");
     expect(calendarSource).toContain('openInterviewBriefRef.current(event)');
     expect(calendarSource).toContain("searchParams.get('edit')");
@@ -45,7 +45,7 @@ describe('interview calendar event layout', () => {
 
   it('shows the nearest interview as a relative, themed banner', () => {
     expect(calendarSource).toContain('interview-next-banner');
-    expect(calendarSource).toContain('formatHomeInterviewBadge(nextInterview.startAt');
+    // Saved-zone relative time is asserted on the rendered banner in InterviewCalendarPage.timezone.test.tsx.
     expect(calendarSource).toContain('Ближайшее собеседование');
     expect(calendarCss).toMatch(/\.interview-next-banner\s*\{[^}]*linear-gradient/s);
     expect(calendarCss).toMatch(/\.interview-next-banner\s*\{[^}]*flex:\s*0 0 auto/s);

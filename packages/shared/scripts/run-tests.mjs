@@ -15,7 +15,7 @@ for (const file of tests) {
   const path = join(srcDir, file);
   process.stdout.write(`\n▶ ${file}\n`);
   try {
-    execFileSync('npx', ['-y', 'tsx', path], { stdio: 'inherit', shell: process.platform === 'win32' });
+    execFileSync(process.execPath, ['--import', 'tsx', path], { stdio: 'inherit' });
   } catch {
     failed += 1;
     process.stdout.write(`✖ ${file} FAILED\n`);

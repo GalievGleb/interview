@@ -9,6 +9,7 @@ import json
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
+from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session
 
 from app.core.errors import AppError
@@ -54,14 +55,24 @@ def upsert_mock_session(
 ) -> dict:
     if session_id != body.id:
         raise AppError("id mismatch", 400, "id_mismatch")
-    row = db.get(MockSession, session_id)
-    if row is None:
-        row = MockSession(id=session_id)
-        db.add(row)
-    row.status = body.status
-    row.started_at = body.startedAt
-    row.updated_at = body.updatedAt
-    row.payload = json.dumps(body.payload, ensure_ascii=False)
+    statement = insert(MockSession).values(
+        id=session_id,
+        status=body.status,
+        started_at=body.startedAt,
+        updated_at=body.updatedAt,
+        payload=json.dumps(body.payload, ensure_ascii=False),
+    )
+    statement = statement.on_conflict_do_update(
+        index_elements=[MockSession.id],
+        set_={
+            "status": statement.excluded.status,
+            "started_at": statement.excluded.started_at,
+            "updated_at": statement.excluded.updated_at,
+            "payload": statement.excluded.payload,
+        },
+        where=statement.excluded.updated_at >= MockSession.updated_at,
+    )
+    db.execute(statement)
     _prune(db)
     db.commit()
     return {"saved": session_id}

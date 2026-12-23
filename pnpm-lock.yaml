@@ -216,6 +216,9 @@ importers:
 
   packages/shared:
     devDependencies:
+      tsx:
+        specifier: ^4.23.13
+        version: 4.23.13
       typescript:
         specifier: ^5.7.3
         version: 5.9.3
