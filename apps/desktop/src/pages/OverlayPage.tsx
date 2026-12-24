@@ -1450,6 +1450,12 @@ export default function OverlayPage() {
     return () => window.removeEventListener('resize', positionMainMenu);
   }, [menuOpen, positionMainMenu]);
 
+  const isMacOverlay = window.electronAPI?.platform === 'darwin';
+  const formatOverlayKeybind = (keys: string): string =>
+    isMacOverlay
+      ? keys.replace(/Ctrl\+/g, '⌘').replace(/Ctrl /g, '⌘ ').replace(/Shift\+/g, '⇧').replace(/Alt\+/g, '⌥')
+      : keys;
+
   const KEYBINDS: Array<{ labelKey: I18nKey; keys: string; d: string }> = [
     { labelKey: 'overlay.kb.toggle', keys: 'Ctrl+Shift+H', d: 'M2 4h20v13H2z|M8 20h8' },
     { labelKey: 'overlay.kb.ask', keys: 'Ctrl+↵', d: 'M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z' },
@@ -1624,7 +1630,7 @@ export default function OverlayPage() {
                           <div key={k.labelKey} className="ovl-menu-row">
                             <Icon d={k.d} />
                             <span className="flex-1">{t(k.labelKey)}</span>
-                            <span className="ovl-kbd">{k.keys}</span>
+                            <span className="ovl-kbd">{formatOverlayKeybind(k.keys)}</span>
                           </div>
                         ))}
 

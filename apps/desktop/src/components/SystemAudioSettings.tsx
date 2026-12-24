@@ -47,13 +47,26 @@ export default function SystemAudioSettings() {
     };
   }, [refreshOutputDevice, stopProbe]);
 
-  const startTest = useCallback(() => {
+  const startTest = useCallback(async () => {
     stopProbe();
     setErrorText('');
     setLevel(0);
     setPeakLevel(0);
-    setStatus('testing');
     void refreshOutputDevice();
+
+    if (isMac && window.electronAPI?.mediaPermissions) {
+      try {
+        const perm = await window.electronAPI.mediaPermissions.getStatus();
+        if (perm.screen === 'denied' || perm.screen === 'restricted') {
+          setStatus('silent');
+          return;
+        }
+      } catch {
+        // Proceed with probe if status check fails.
+      }
+    }
+
+    setStatus('testing');
 
     probeRef.current = startSystemAudioProbe({
       onProgress: (progress) => {
@@ -74,7 +87,7 @@ export default function SystemAudioSettings() {
         setStatus('error');
       },
     });
-  }, [refreshOutputDevice, stopProbe]);
+  }, [isMac, refreshOutputDevice, stopProbe]);
 
   const cancelTest = useCallback(() => {
     stopProbe();
@@ -142,12 +155,12 @@ export default function SystemAudioSettings() {
                 {t('mic.stop')}
               </button>
             ) : status === 'idle' ? (
-              <button type="button" className="btn-primary btn-sm" onClick={startTest}>
+              <button type="button" className="btn-primary btn-sm" onClick={() => void startTest()}>
                 <Volume2 size={14} aria-hidden="true" />
                 {t('sysAudio.start')}
               </button>
             ) : (
-              <button type="button" className="btn-secondary btn-sm" onClick={startTest}>
+              <button type="button" className="btn-secondary btn-sm" onClick={() => void startTest()}>
                 <RotateCcw size={14} aria-hidden="true" />
                 {t('sysAudio.retry')}
               </button>
@@ -202,9 +215,20 @@ export default function SystemAudioSettings() {
         )}
 
         {status === 'error' && errorText && (
-          <p className="mt-3 text-xs text-red-400" role="alert">
-            {errorText}
-          </p>
+          <div className="mt-3 space-y-2">
+            <p className="text-xs text-red-400" role="alert">
+              {errorText}
+            </p>
+            {isMac && window.electronAPI?.mediaPermissions && (
+              <button
+                type="button"
+                className="btn-secondary btn-sm"
+                onClick={openMacScreenSettings}
+              >
+                {t('sysAudio.openMacSettings')}
+              </button>
+            )}
+          </div>
         )}
       </div>
 
